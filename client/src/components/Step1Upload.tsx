@@ -67,6 +67,8 @@ export function Step1Upload({ onReady, onError, error }: Props) {
   return (
     <section className="panel">
       <div className="hero-compare" role="img" aria-label="So sánh trước và sau">
+        <div className="hero-half before" aria-hidden="true" />
+        <div className="hero-half after" aria-hidden="true" />
         <div className="compare-labels">
           <span>TRƯỚC</span>
           <span>SAU</span>

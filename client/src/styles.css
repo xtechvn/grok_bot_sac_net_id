@@ -114,12 +114,27 @@ a {
   position: relative;
   border-radius: 18px;
   overflow: clip;
-  min-height: 210px;
-  background:
-    linear-gradient(135deg, rgba(11, 79, 156, 0.12), rgba(31, 111, 209, 0.05)),
-    url("/sample-portrait.jpg") center/cover no-repeat;
+  min-height: 220px;
+  background: #d7e3f4;
   box-shadow: var(--shadow);
   animation: fade-in 0.7s ease both;
+}
+
+.hero-compare .hero-half {
+  position: absolute;
+  inset: 0;
+  background: url("/sample-portrait.jpg") center 18% / cover no-repeat;
+}
+
+.hero-compare .hero-half.before {
+  clip-path: inset(0 50% 0 0);
+  filter: grayscale(0.35) brightness(0.82) contrast(0.95);
+}
+
+.hero-compare .hero-half.after {
+  clip-path: inset(0 0 0 50%);
+  /* Simulate clean ID look on the right half */
+  filter: saturate(1.05) contrast(1.05);
 }
 
 .hero-compare::after {
@@ -128,10 +143,9 @@ a {
   inset: 0;
   background: linear-gradient(
     90deg,
-    rgba(20, 40, 70, 0.35) 0%,
-    rgba(20, 40, 70, 0.08) 48%,
-    rgba(255, 255, 255, 0.2) 52%,
-    rgba(255, 255, 255, 0.05) 100%
+    transparent 48%,
+    rgba(255, 255, 255, 0.55) 50%,
+    transparent 52%
   );
   pointer-events: none;
 }
@@ -233,13 +247,13 @@ a {
   position: sticky;
   top: 0;
   z-index: 20;
-  background: rgba(243, 246, 251, 0.92);
-  backdrop-filter: blur(8px);
+  background: #eef3fa;
   border: 1px solid var(--line);
   border-radius: 16px;
   padding: 10px;
   margin-bottom: 14px;
   overflow: clip;
+  box-shadow: 0 10px 24px rgba(15, 40, 80, 0.12);
 }
 
 .preview-frame {
