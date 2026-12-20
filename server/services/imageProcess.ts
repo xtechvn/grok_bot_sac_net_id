@@ -15,7 +15,7 @@ import {
   yawOffset,
   type FaceDetection,
 } from "./vision.js";
-import { applyOutfit } from "./outfit.js";
+import { applyOutfit, type OutfitResult } from "./outfit.js";
 
 /**
  * Sắc Nét ID image pipeline — 100% local:
@@ -94,6 +94,8 @@ export interface ProcessResult {
   compliance: ComplianceResult;
   measurements: Measurements;
   outfitWarning?: string;
+  /** Garment placement (output coords) when an outfit was applied — for QA/debug. */
+  outfitGeometry?: OutfitResult["geometry"];
   autoFixActions: string[];
 }
 
@@ -237,6 +239,26 @@ export function buildFaceLockMask(width: number, height: number, box: FaceBox): 
   return m;
 }
 
+/**
+ * faceLock = ellipse ∩ (personMatte ≥ 95% ∪ inner ellipse). Inner ellipse (72% radii) is always
+ * locked so eyes/nose/mouth/cheeks are never affected by matte noise.
+ */
+/** Outer-ring face pixels must be (almost) pure person: anti-aliased jaw/cheek edge pixels still carry
+ * the old background colour, so they go through decontamination instead of being pasted back. */
+const FACE_LOCK_EDGE_MATTE = 242;
+
+export function refineFaceLock(faceLock: Uint8Array, matte: Buffer | Uint8Array, width: number, height: number, box: FaceBox): void {
+  const inner = buildFaceLockMask(width, height, {
+    x: box.x + box.width * 0.14,
+    y: box.y + box.height * 0.14,
+    width: box.width * 0.72,
+    height: box.height * 0.72,
+  });
+  for (let i = 0; i < faceLock.length; i++) {
+    if (faceLock[i] && !inner[i] && matte[i] < FACE_LOCK_EDGE_MATTE) faceLock[i] = 0;
+  }
+}
+
 function collectMasked(rgb: Buffer, mask: Uint8Array): Buffer {
   let n = 0;
   for (let i = 0; i < mask.length; i++) if (mask[i]) n++;
@@ -269,6 +291,33 @@ export async function buildPersonMatte(image: Buffer, faceBox?: FaceBox): Promis
     for (let i = 0; i < lock.length; i++) if (lock[i]) seg.matte[i] = 255;
   }
   return seg;
+}
+
+export async function suppressBackgroundSpill(
+  fg: Buffer,
+  matte: Buffer,
+  oldBg: Buffer,
+  faceLock: Uint8Array,
+  width: number,
+  height: number
+): Promise<void> {
+  const soft = await sharp(matte, { raw: { width, height, channels: 1 } }).blur(1.6).extractChannel(0).raw().toBuffer();
+  for (let i = 0; i < width * height; i++) {
+    if (faceLock[i] || matte[i] < 6) continue;
+    if (soft[i] >= 250 && matte[i] >= 250) continue; // interior
+    const br = oldBg[i * 3];
+    const bgc = oldBg[i * 3 + 1];
+    const bb = oldBg[i * 3 + 2];
+    const mx = Math.max(br, bgc, bb);
+    const mn = Math.min(br, bgc, bb);
+    if (mx - mn < 60) continue; // neutral (white/grey) backdrop: nothing to suppress
+    const mean = (br + bgc + bb) / 3;
+    const dom = [br > mean + 12, bgc > mean + 12, bb > mean + 12];
+    let ref = -1;
+    for (let k = 0; k < 3; k++) if (!dom[k]) ref = Math.max(ref, fg[i * 3 + k]);
+    if (ref < 0) continue;
+    for (let k = 0; k < 3; k++) if (dom[k] && fg[i * 3 + k] > ref) fg[i * 3 + k] = ref;
+  }
 }
 
 /** Normalised-convolution estimate of the ORIGINAL background colour behind every pixel. */
@@ -444,8 +493,32 @@ async function extractWithPadding(src: Buffer, srcW: number, srcH: number, c: Cr
 
 // ------------------------------------------------------------------ measurement
 
-function measureLight(rgb: Buffer, mask: Uint8Array, width: number, box: FaceBox) {
-  const cx = box.x + box.width / 2;
+/**
+ * Face lighting measured on INTERIOR face skin only: the band from the eyes to just below the
+ * mouth, ±38% of the face width around the nose, skin pixels only (hair fringe, eyebrows, pupils,
+ * nostrils and any background are excluded). Left/right balance is split on the nose line,
+ * so an off-centre face box (ears, hair, background on one side) cannot fake a one-sided shadow.
+ */
+function measureLight(rgb: Buffer, mask: Uint8Array, width: number, box: FaceBox, face?: FaceDetection) {
+  const eyeY = face ? (face.eyeL.y + face.eyeR.y) / 2 : box.y + box.height * 0.4;
+  const mouthY = face ? (face.mouthL.y + face.mouthR.y) / 2 : box.y + box.height * 0.75;
+  const noseX = face ? face.nose.x : box.x + box.width / 2;
+  const y0 = eyeY + (mouthY - eyeY) * 0.12;
+  const y1 = mouthY + (mouthY - eyeY) * 0.25;
+  const halfW = box.width * 0.38;
+  const region: number[] = [];
+  const lums: number[] = [];
+  for (let i = 0; i < mask.length; i++) {
+    if (!mask[i]) continue;
+    const x = i % width;
+    const y = (i - x) / width;
+    if (y < y0 || y > y1 || Math.abs(x - noseX) > halfW) continue;
+    region.push(i);
+    lums.push(lumOf(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]));
+  }
+  if (!region.length) return { mean: 0, std: 0, balance: 0, blownPct: 100, darkPct: 100 };
+  const sorted = [...lums].sort((p, q) => p - q);
+  const med = sorted[Math.floor(sorted.length / 2)];
   let n = 0;
   let sum = 0;
   let sum2 = 0;
@@ -455,19 +528,21 @@ function measureLight(rgb: Buffer, mask: Uint8Array, width: number, box: FaceBox
   let lN = 0;
   let rSum = 0;
   let rN = 0;
-  for (let i = 0; i < mask.length; i++) {
-    if (!mask[i]) continue;
-    const l = lumOf(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]);
+  for (let k = 0; k < region.length; k++) {
+    const i = region[k];
+    const l = lums[k];
+    if (rgb[i * 3] >= 250 && rgb[i * 3 + 1] >= 250 && rgb[i * 3 + 2] >= 250) blown++;
+    if (l < 30) dark++;
+    // skin only: reject features (eyes/brows/nostrils/lip line) and non-skin hues
+    if (l < med * 0.6 || l > med * 1.5 + 10 || rgb[i * 3] < rgb[i * 3 + 2]) continue;
     n++;
     sum += l;
     sum2 += l * l;
-    if (rgb[i * 3] >= 250 && rgb[i * 3 + 1] >= 250 && rgb[i * 3 + 2] >= 250) blown++;
-    if (l < 30) dark++;
     const x = i % width;
-    if (x < cx - box.width * 0.08) {
+    if (x < noseX - box.width * 0.06) {
       lSum += l;
       lN++;
-    } else if (x > cx + box.width * 0.08) {
+    } else if (x > noseX + box.width * 0.06) {
       rSum += l;
       rN++;
     }
@@ -477,7 +552,13 @@ function measureLight(rgb: Buffer, mask: Uint8Array, width: number, box: FaceBox
   const lm = lN ? lSum / lN : 0;
   const rm = rN ? rSum / rN : 0;
   const balance = Math.max(lm, rm) > 0 ? Math.min(lm, rm) / Math.max(lm, rm) : 0;
-  return { mean, std, balance, blownPct: n ? (blown / n) * 100 : 100, darkPct: n ? (dark / n) * 100 : 100 };
+  return {
+    mean,
+    std,
+    balance,
+    blownPct: (blown / region.length) * 100,
+    darkPct: (dark / region.length) * 100,
+  };
 }
 
 function measureBackground(rgb: Buffer, matte: Buffer, width: number, height: number, target: [number, number, number]) {
@@ -671,6 +752,11 @@ export async function processPortrait(inputBuf: Buffer, options: ProcessOptions)
     .extractChannel(0)
     .raw()
     .toBuffer();
+  // FACE LOCK ∩ person matte: the ellipse of the face box can reach past the cheeks/jaw into the
+  // old background (e.g. blue corners under the cheeks). Those pixels are NOT face — they are
+  // released from the lock so they get background replacement. The face interior (inner ellipse)
+  // stays 100% locked regardless of the matte.
+  refineFaceLock(faceLock, matte, W, H, outputFaceBox);
   for (let i = 0; i < faceLock.length; i++) if (faceLock[i]) matte[i] = 255;
 
   // 5) Foreground estimate with colour decontamination (removes old-background halo in hair)
@@ -684,6 +770,12 @@ export async function processPortrait(inputBuf: Buffer, options: ProcessOptions)
       fg[i * 3 + k] = clamp(Math.round(v), 0, 255);
     }
   }
+
+  // 5b) Old-background spill suppression on the silhouette edge (e.g. cyan fringe along the jaw/ears
+  //     from a blue backdrop). Only when the old backdrop is strongly coloured, only in a thin edge
+  //     band, never on FACE LOCK pixels: channels dominated by the old backdrop are limited to the
+  //     pixel's own non-backdrop channels.
+  await suppressBackgroundSpill(fg, matte, oldBg, faceLock, W, H);
 
   // 6) Studio light — gentle shadow lift on NON-face person pixels only
   if (studioLight) {
@@ -731,7 +823,7 @@ export async function processPortrait(inputBuf: Buffer, options: ProcessOptions)
   // 10) REAL measurement on the final image
   const finalPng = await sharp(rgb, { raw: { width: W, height: H, channels: 3 } }).png({ compressionLevel: 1 }).toBuffer();
   const finalFace = (await detectPrimaryFace(finalPng)).face;
-  const light = measureLight(rgb, faceLock, W, outputFaceBox);
+  const light = measureLight(rgb, faceLock, W, outputFaceBox, faceOut);
   const bgm = measureBackground(rgb, matte, W, H, target);
   const fileSpec = await measureFileSpec(jpeg, preset);
   let headRatio = 0;
@@ -773,6 +865,7 @@ export async function processPortrait(inputBuf: Buffer, options: ProcessOptions)
     compliance,
     measurements,
     outfitWarning: outfitRes.warning,
+    outfitGeometry: outfitRes.geometry,
     autoFixActions: actions,
   };
 }

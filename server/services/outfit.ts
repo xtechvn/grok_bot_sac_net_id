@@ -1,15 +1,21 @@
 import sharp from "sharp";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { OutfitId } from "../config.js";
 import type { FaceDetection } from "./vision.js";
 
 /**
- * Realistic garment compositing for ID photos (100% local, deterministic):
- *  - high-resolution vector garment templates (shading gradients, collars, lapels,
- *    plackets, buttons, soft drop shadows) rendered with librsvg at output resolution,
- *  - anchored to the detected chin / neck / mouth landmarks and the person's real
- *    shoulder silhouette (MODNet matte),
- *  - kept BEHIND the face lock region and long hair (hair occlusion mask),
- *  - with real fit / occlusion warnings.
+ * Photographic garment compositing for ID photos (100% local, deterministic):
+ *  - real studio photos of each garment (chroma-keyed offline by scripts/build-outfit-assets.mjs
+ *    into RGBA PNGs with measured anchors: neck cavity, collar top, V-notch, shoulder tips),
+ *  - scaled from the person's real shoulder width (MODNet matte) / neck width and aligned on
+ *    the chin + neck centre (YuNet landmarks),
+ *  - the customer's OLD torso and collar are painted out first (they become background), the
+ *    garment is composited, and only the real face, jaw, neck skin and hair are kept on top,
+ *  - the neck cavity of the collar is filled with the collar's own inner shade (like a real
+ *    shirt worn on a neck), exposure gently matched to the portrait,
+ *  - real fit / occlusion warnings. FACE LOCK pixels are never touched.
  */
 
 export interface OutfitContext {
@@ -19,7 +25,7 @@ export interface OutfitContext {
   fg: Buffer;
   /** Geometry-only original pixels (RGB). */
   geom: Buffer;
-  /** Person matte 0..255. */
+  /** Person matte 0..255 (mutated in place: becomes the final foreground coverage). */
   matte: Buffer;
   /** Face lock mask (1 = locked face pixel, never modified). */
   faceLock: Uint8Array;
@@ -36,7 +42,133 @@ export interface OutfitResult {
   /** Fraction (0..1) of the collar/shoulder zone covered by hair. */
   hairCoverage: number;
   /** Debug geometry (output coords). */
-  geometry?: { cx: number; chinY: number; neckHalf: number; collarTop: number; vBottom: number };
+  geometry?: { cx: number; chinY: number; scale: number; collarTop: number; notchY: number; shoulderW: number; neckW: number; clothingStart: number };
+}
+
+export type GarmentId = Exclude<OutfitId, "original">;
+
+export interface GarmentAnchors {
+  width: number;
+  height: number;
+  cavityCx: number;
+  collarTopY: number;
+  cavityTopY: number;
+  notchY: number;
+  cavityL: number;
+  cavityR: number;
+  shoulderY: number;
+  shoulderL: number;
+  shoulderR: number;
+}
+
+interface GarmentTemplate {
+  rgba: Buffer;
+  /** 255 where the garment is BEHIND the neck (collar opening + back collar band), 0 = in front. */
+  behind: Buffer;
+  width: number;
+  height: number;
+  anchors: GarmentAnchors;
+}
+
+/** Per-garment placement: where the back-collar top sits relative to the chin (× face height). */
+const COLLAR_TOP_FROM_CHIN: Record<GarmentId, number> = {
+  shirt_white: -0.06,
+  vest: -0.04,
+  ao_dai: -0.06,
+};
+
+/** Collar opening width relative to the real neck width (a standing áo dài collar is snug). */
+const NECK_FIT: Record<GarmentId, number> = {
+  shirt_white: 1.1,
+  vest: 1.1,
+  ao_dai: 0.85,
+};
+
+function assetsDir(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    join(here, "..", "assets", "outfits"), // server/services → server/assets (tsx) | dist/server/services → dist/server/assets
+    resolve(process.cwd(), "server", "assets", "outfits"),
+    resolve(process.cwd(), "dist", "server", "assets", "outfits"),
+  ];
+  for (const c of candidates) if (existsSync(join(c, "anchors.json"))) return c;
+  throw new Error("Outfit templates not found (server/assets/outfits)");
+}
+
+let anchorsCache: Record<GarmentId, GarmentAnchors> | null = null;
+const templateCache = new Map<GarmentId, Promise<GarmentTemplate>>();
+
+export function getGarmentAnchors(id: GarmentId): GarmentAnchors {
+  if (!anchorsCache) anchorsCache = JSON.parse(readFileSync(join(assetsDir(), "anchors.json"), "utf8"));
+  return anchorsCache![id];
+}
+
+/** Load the RGBA template once; fill the neck cavity with the collar's inner shade. */
+export function loadGarment(id: GarmentId): Promise<GarmentTemplate> {
+  let p = templateCache.get(id);
+  if (!p) {
+    p = (async () => {
+      const anchors = getGarmentAnchors(id);
+      const { data, info } = await sharp(join(assetsDir(), id + ".png"))
+        .ensureAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+      const behind = fillCavity(data, info.width, info.height, anchors);
+      return { rgba: data, behind, width: info.width, height: info.height, anchors };
+    })();
+    p.catch(() => templateCache.delete(id));
+    templateCache.set(id, p);
+  }
+  return p;
+}
+
+/** Inside of the collar (what a worn collar shows around the neck): darker collar colour, opaque. */
+function fillCavity(rgba: Buffer, w: number, h: number, a: GarmentAnchors): Buffer {
+  const behind = Buffer.alloc(w * h);
+  const cavBottom = new Int32Array(w).fill(-1);
+  const A = (x: number, y: number) => rgba[(y * w + x) * 4 + 3];
+  const cx = Math.round(a.cavityCx);
+  const y0 = Math.max(0, a.collarTopY);
+  const y1 = Math.min(h - 1, a.notchY + 2);
+  for (let y = y0; y <= y1; y++) {
+    if (A(cx, y) >= 128) continue;
+    let L = cx;
+    let R = cx;
+    while (L > 0 && A(L - 1, y) < 250) L--;
+    while (R < w - 1 && A(R + 1, y) < 250) R++;
+    if (L === 0 || R === w - 1) continue;
+    // collar colour just outside the opening
+    const ref = [0, 0, 0];
+    let n = 0;
+    for (const x of [L - 1, L - 2, L - 3, R + 1, R + 2, R + 3]) {
+      if (x < 0 || x >= w) continue;
+      const i = (y * w + x) * 4;
+      ref[0] += rgba[i];
+      ref[1] += rgba[i + 1];
+      ref[2] += rgba[i + 2];
+      n++;
+    }
+    if (!n) continue;
+    const t = (y - y0) / Math.max(1, y1 - y0);
+    const shade = 0.88 - 0.2 * t;
+    for (let x = L; x <= R; x++) {
+      const i = (y * w + x) * 4;
+      const al = rgba[i + 3] / 255;
+      // soft radial darkening toward the middle (neck shadow)
+      const m = 1 - 0.12 * (1 - Math.abs((x - (L + R) / 2) / Math.max(1, (R - L) / 2)));
+      for (let k = 0; k < 3; k++) {
+        const s = (ref[k] / n) * shade * m;
+        rgba[i + k] = Math.round(rgba[i + k] * al + s * (1 - al));
+      }
+      rgba[i + 3] = 255;
+      cavBottom[x] = Math.max(cavBottom[x], y);
+    }
+  }
+  // back collar band: everything above the opening in its columns is behind the neck
+  for (let x = 0; x < w; x++) {
+    for (let y = 0; y <= cavBottom[x]; y++) behind[y * w + x] = 255;
+  }
+  return behind;
 }
 
 const lum = (r: number, g: number, b: number) => 0.299 * r + 0.587 * g + 0.114 * b;
@@ -47,36 +179,6 @@ function median(values: number[]): number {
   if (!values.length) return 0;
   const s = [...values].sort((a, b) => a - b);
   return s[Math.floor(s.length / 2)];
-}
-
-function f(n: number): string {
-  return n.toFixed(1);
-}
-
-/** Median colour of person pixels in a rectangle of the geometry image. */
-function sampleColor(
-  ctx: OutfitContext,
-  x0: number,
-  y0: number,
-  x1: number,
-  y1: number,
-  minMatte = 200
-): number[] | null {
-  const { width, height, geom, matte } = ctx;
-  const rs: number[] = [];
-  const gs: number[] = [];
-  const bs: number[] = [];
-  for (let y = Math.max(0, Math.floor(y0)); y < Math.min(height, Math.ceil(y1)); y++) {
-    for (let x = Math.max(0, Math.floor(x0)); x < Math.min(width, Math.ceil(x1)); x++) {
-      const i = y * width + x;
-      if (matte[i] < minMatte) continue;
-      rs.push(geom[i * 3]);
-      gs.push(geom[i * 3 + 1]);
-      bs.push(geom[i * 3 + 2]);
-    }
-  }
-  if (rs.length < 12) return null;
-  return [median(rs), median(gs), median(bs)];
 }
 
 /** Hair colour from the hair cap between crown and the top of the face box. */
@@ -157,36 +259,6 @@ function buildHairMask(ctx: OutfitContext): Uint8Array {
   return mask;
 }
 
-/** First row below the chin where the neck stops being skin (original clothing starts). */
-function findClothingStart(ctx: OutfitContext, cx: number, skin: number[] | null): number {
-  const { width, height, geom, face } = ctx;
-  const chinY = face.y + face.height;
-  if (!skin) return chinY + face.height * 0.25;
-  const half = Math.max(2, face.width * 0.08);
-  let run = 0;
-  for (let y = Math.floor(chinY + face.height * 0.05); y < height; y++) {
-    let r = 0;
-    let g = 0;
-    let b = 0;
-    let n = 0;
-    for (let x = Math.max(0, Math.floor(cx - half)); x < Math.min(width, Math.ceil(cx + half)); x++) {
-      const i = (y * width + x) * 3;
-      r += geom[i];
-      g += geom[i + 1];
-      b += geom[i + 2];
-      n++;
-    }
-    if (!n) continue;
-    if (dist3(skin, r / n, g / n, b / n) > 55) {
-      run++;
-      if (run >= 3) return y - 2;
-    } else {
-      run = 0;
-    }
-  }
-  return height;
-}
-
 /** Top of the shoulder (first person pixel below the chin that is not hair) at column x. */
 function shoulderTopAt(ctx: OutfitContext, x: number, hair: Uint8Array): number | null {
   const { width, height, matte, face } = ctx;
@@ -200,266 +272,294 @@ function shoulderTopAt(ctx: OutfitContext, x: number, hair: Uint8Array): number 
   return null;
 }
 
-interface Geo {
-  W: number;
-  H: number;
-  cx: number;
-  fw: number;
-  fh: number;
-  chinY: number;
-  N: number;
-  y0: number;
-  vB: number;
-  ys: number;
+interface SkinModel {
+  rb: number;
+  rg: number;
+  lum: number;
 }
 
-function shirtCollar(g: Geo, scale = 1): string {
-  const { cx, fw, fh, N, y0, vB } = g;
-  const s = scale;
-  const wing = (dir: 1 | -1) => {
-    const sx = (v: number) => cx + dir * v;
-    return [
-      "M", f(sx(N + 0.03 * fw * s)), f(y0 - 0.07 * fh),
-      "C", f(sx(N - 0.02 * fw)), f(y0 + 0.08 * fh), f(sx(0.10 * fw)), f(vB - 0.06 * fh), f(sx(0.005 * fw)), f(vB + 0.01 * fh),
-      "L", f(sx(N * 0.55 + 0.16 * fw * s)), f(vB + 0.13 * fh * s),
-      "Q", f(sx(N + 0.2 * fw * s)), f(y0 + 0.16 * fh * s), f(sx(N + 0.2 * fw * s)), f(y0 + 0.0 * fh),
-      "Q", f(sx(N + 0.13 * fw * s)), f(y0 - 0.06 * fh), f(sx(N + 0.03 * fw * s)), f(y0 - 0.07 * fh),
-      "Z",
-    ].join(" ");
-  };
-  return (
-    '<g filter="url(#shadow)" opacity="0.55"><path d="' + wing(-1) + '" fill="#000" transform="translate(0,' + f(fh * 0.02) + ')"/>' +
-    '<path d="' + wing(1) + '" fill="#000" transform="translate(0,' + f(fh * 0.02) + ')"/></g>' +
-    '<path d="' + wing(-1) + '" fill="url(#collarL)" stroke="#b9bfc8" stroke-width="' + f(Math.max(0.6, fw * 0.006)) + '"/>' +
-    '<path d="' + wing(1) + '" fill="url(#collarR)" stroke="#b9bfc8" stroke-width="' + f(Math.max(0.6, fw * 0.006)) + '"/>' +
-    // collar stitching
-    '<path d="' + wing(-1) + '" fill="none" stroke="#d5d9df" stroke-dasharray="' + f(fw * 0.012) + ' ' + f(fw * 0.01) + '" stroke-width="' + f(Math.max(0.4, fw * 0.003)) + '" transform="translate(' + f(fw * 0.012) + ',' + f(fh * 0.006) + ') scale(1)" opacity="0.7"/>' +
-    '<path d="' + wing(1) + '" fill="none" stroke="#d5d9df" stroke-dasharray="' + f(fw * 0.012) + ' ' + f(fw * 0.01) + '" stroke-width="' + f(Math.max(0.4, fw * 0.003)) + '" transform="translate(' + f(-fw * 0.012) + ',' + f(fh * 0.006) + ')" opacity="0.7"/>'
-  );
-}
-
-function commonDefs(g: Geo): string {
-  const blur = Math.max(1, g.fw * 0.02);
-  return (
-    '<filter id="shadow" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="' + f(blur) + '"/></filter>' +
-    '<filter id="soft" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="' + f(blur * 2.2) + '"/></filter>' +
-    '<linearGradient id="collarL" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e4e7ec"/></linearGradient>' +
-    '<linearGradient id="collarR" x1="1" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e4e7ec"/></linearGradient>'
-  );
-}
-
-function bodyPath(g: Geo, neckLine: string): string {
-  const { W, H, cx, fw, fh, N, y0, ys, chinY } = g;
-  // The collar band wraps the neck sides up to just under the jaw so no original clothing shows.
-  const bandY = Math.min(y0, chinY + 0.02 * fh);
-  return [
-    "M", f(-10), f(ys),
-    "L", f(cx - N - 0.1 * fw), f(bandY),
-    "Q", f(cx - N), f(bandY), f(cx - N), f(y0),
-    neckLine,
-    "Q", f(cx + N), f(bandY), f(cx + N + 0.1 * fw), f(bandY),
-    "L", f(W + 10), f(ys),
-    "L", f(W + 10), f(H + 10), "L", f(-10), f(H + 10), "Z",
-  ].join(" ");
-}
-
-function shirtSvg(g: Geo): string {
-  const { W, H, cx, fw, fh, N, y0, vB } = g;
-  const neck = ["L", f(cx), f(vB), "L", f(cx + N), f(y0)].join(" ");
-  const buttons: string[] = [];
-  for (let y = vB + 0.3 * fh; y < H + fh * 0.1; y += 0.42 * fh) {
-    const r = Math.max(1.2, fw * 0.028);
-    buttons.push(
-      '<circle cx="' + f(cx) + '" cy="' + f(y) + '" r="' + f(r) + '" fill="#fbfbfb" stroke="#a7adb6" stroke-width="' + f(Math.max(0.5, fw * 0.005)) + '"/>' +
-        '<circle cx="' + f(cx - r * 0.35) + '" cy="' + f(y) + '" r="' + f(r * 0.16) + '" fill="#9aa0a9"/>' +
-        '<circle cx="' + f(cx + r * 0.35) + '" cy="' + f(y) + '" r="' + f(r * 0.16) + '" fill="#9aa0a9"/>'
-    );
+/** Skin statistics from the locked face (cheek band), original pixels. */
+function skinModel(ctx: OutfitContext): SkinModel | null {
+  const { width, geom, faceLock, face } = ctx;
+  const y0 = Math.floor(face.y + face.height * 0.45);
+  const y1 = Math.ceil(face.y + face.height * 0.85);
+  const rb: number[] = [];
+  const rg: number[] = [];
+  const ls: number[] = [];
+  for (let y = Math.max(0, y0); y < Math.min(ctx.height, y1); y++) {
+    for (let x = Math.max(0, Math.floor(face.x)); x < Math.min(width, Math.ceil(face.x + face.width)); x++) {
+      const i = y * width + x;
+      if (!faceLock[i]) continue;
+      const r = geom[i * 3];
+      const g = geom[i * 3 + 1];
+      const b = geom[i * 3 + 2];
+      rb.push(r - b);
+      rg.push(r - g);
+      ls.push(lum(r, g, b));
+    }
   }
+  if (ls.length < 50) return null;
+  return { rb: median(rb), rg: median(rg), lum: median(ls) };
+}
+
+function isSkin(s: SkinModel, r: number, g: number, b: number): boolean {
+  const l = lum(r, g, b);
+  const rb = r - b;
+  const rg = r - g;
   return (
-    '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + " " + H + '"><defs>' +
-    commonDefs(g) +
-    '<linearGradient id="body" x1="0" y1="0" x2="' + W + '" y2="0" gradientUnits="userSpaceOnUse">' +
-    '<stop offset="0" stop-color="#d3d8df"/><stop offset="' + (Math.max(0.05, (cx - 1.4 * fw) / W)).toFixed(3) + '" stop-color="#e9ecf0"/>' +
-    '<stop offset="' + (cx / W).toFixed(3) + '" stop-color="#fdfdfd"/><stop offset="' + (Math.min(0.95, (cx + 1.4 * fw) / W)).toFixed(3) + '" stop-color="#e9ecf0"/><stop offset="1" stop-color="#d3d8df"/></linearGradient>' +
-    '<linearGradient id="vshade" x1="0" y1="' + f(y0) + '" x2="0" y2="' + f(H) + '" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#000" stop-opacity="0.10"/><stop offset="0.35" stop-color="#000" stop-opacity="0"/></linearGradient>' +
-    "</defs>" +
-    '<path d="' + bodyPath(g, neck) + '" fill="url(#body)"/>' +
-    '<path d="' + bodyPath(g, neck) + '" fill="url(#vshade)"/>' +
-    // soft chest folds
-    '<g filter="url(#soft)" opacity="0.22" stroke="#7d8591" fill="none" stroke-width="' + f(fw * 0.03) + '">' +
-    '<path d="M ' + f(cx - 0.9 * fw) + " " + f(vB + 0.5 * fh) + " Q " + f(cx - 0.6 * fw) + " " + f(vB + 0.9 * fh) + " " + f(cx - 0.75 * fw) + " " + f(H) + '"/>' +
-    '<path d="M ' + f(cx + 0.9 * fw) + " " + f(vB + 0.5 * fh) + " Q " + f(cx + 0.6 * fw) + " " + f(vB + 0.9 * fh) + " " + f(cx + 0.75 * fw) + " " + f(H) + '"/></g>' +
-    // placket
-    '<path d="M ' + f(cx - 0.055 * fw) + " " + f(vB) + " L " + f(cx - 0.055 * fw) + " " + f(H + 5) + " M " + f(cx + 0.055 * fw) + " " + f(vB) + " L " + f(cx + 0.055 * fw) + " " + f(H + 5) + '" stroke="#cdd2d9" stroke-width="' + f(Math.max(0.6, fw * 0.007)) + '" fill="none"/>' +
-    buttons.join("") +
-    shirtCollar(g) +
-    "</svg>"
+    rb >= Math.max(8, s.rb * 0.3) && // shadowed jaw/neck skin picks up bounce light from a coloured backdrop
+    rb <= s.rb * 2.2 + 30 &&
+    rg >= Math.max(2, s.rg * 0.18) &&
+    l >= s.lum * 0.3 &&
+    l <= Math.min(255, s.lum * 1.3 + 25)
   );
 }
 
-function vestSvg(g: Geo): string {
-  const { W, H, cx, fw, fh, N, y0, vB } = g;
-  const sV = y0 + 1.55 * fh;
-  const neck = ["L", f(cx), f(vB), "L", f(cx + N), f(y0)].join(" ");
-  const lapel = (dir: 1 | -1) => {
-    const sx = (v: number) => cx + dir * v;
-    return [
-      "M", f(sx(N * 1.02)), f(y0 - 0.02 * fh),
-      "L", f(sx(0.03 * fw)), f(sV),
-      "L", f(sx(0.36 * fw + N)), f(y0 + 1.0 * fh),
-      "L", f(sx(N + 0.36 * fw)), f(y0 + 0.56 * fh),
-      "L", f(sx(N + 0.22 * fw)), f(y0 + 0.47 * fh),
-      "L", f(sx(N + 0.2 * fw)), f(y0 + 0.08 * fh),
-      "Z",
-    ].join(" ");
-  };
-  const shirtV = [
-    "M", f(cx - N * 1.04), f(y0 - 0.02 * fh), "L", f(cx + N * 1.04), f(y0 - 0.02 * fh),
-    "L", f(cx + 0.03 * fw), f(sV), "L", f(cx - 0.03 * fw), f(sV), "Z",
-  ].join(" ");
-  const sw = f(Math.max(0.6, fw * 0.007));
-  return (
-    '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + " " + H + '"><defs>' +
-    commonDefs(g) +
-    '<linearGradient id="navy" x1="0" y1="0" x2="' + W + '" y2="0" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#0f1522"/>' +
-    '<stop offset="' + (cx / W).toFixed(3) + '" stop-color="#243049"/><stop offset="1" stop-color="#0f1522"/></linearGradient>' +
-    '<radialGradient id="shoulderHi" cx="' + f(cx) + '" cy="' + f(g.ys) + '" r="' + f(fw * 1.8) + '" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#5a6a8e" stop-opacity="0.35"/><stop offset="1" stop-color="#5a6a8e" stop-opacity="0"/></radialGradient>' +
-    '<linearGradient id="lapelL" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2f3c5c"/><stop offset="1" stop-color="#1b2438"/></linearGradient>' +
-    '<linearGradient id="lapelR" x1="1" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2f3c5c"/><stop offset="1" stop-color="#1b2438"/></linearGradient>' +
-    '<linearGradient id="shirtW" x1="0" y1="' + f(y0) + '" x2="0" y2="' + f(H) + '" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#f2f4f7"/><stop offset="1" stop-color="#fdfdfd"/></linearGradient>' +
-    "</defs>" +
-    '<path d="' + bodyPath(g, neck) + '" fill="url(#navy)"/>' +
-    '<path d="' + bodyPath(g, neck) + '" fill="url(#shoulderHi)"/>' +
-    '<path d="' + shirtV + '" fill="url(#shirtW)"/>' +
-    '<path d="M ' + f(cx) + " " + f(vB + 0.04 * fh) + " L " + f(cx) + " " + f(H + 5) + '" stroke="#d6dae0" stroke-width="' + sw + '"/>' +
-    shirtCollar(g, 0.82) +
-    '<g filter="url(#shadow)" opacity="0.6"><path d="' + lapel(-1) + '" fill="#000" transform="translate(' + f(-fw * 0.02) + ',' + f(fh * 0.015) + ')"/><path d="' + lapel(1) + '" fill="#000" transform="translate(' + f(fw * 0.02) + ',' + f(fh * 0.015) + ')"/></g>' +
-    '<path d="' + lapel(-1) + '" fill="url(#lapelL)" stroke="#0b101a" stroke-width="' + sw + '"/>' +
-    '<path d="' + lapel(1) + '" fill="url(#lapelR)" stroke="#0b101a" stroke-width="' + sw + '"/>' +
-    '<path d="M ' + f(cx - N * 1.02) + " " + f(y0) + " L " + f(cx - 0.03 * fw) + " " + f(sV) + " M " + f(cx + N * 1.02) + " " + f(y0) + " L " + f(cx + 0.03 * fw) + " " + f(sV) + '" stroke="#4a5a7e" stroke-width="' + sw + '" opacity="0.8"/>' +
-    "</svg>"
-  );
-}
-
-function aoDaiSvg(g: Geo): string {
-  const { W, H, cx, fw, fh, N, chinY } = g;
-  const topSide = chinY + 0.08 * fh;
-  const topMid = chinY + 0.14 * fh;
-  const botSide = chinY + 0.25 * fh;
-  const botMid = chinY + 0.3 * fh;
-  const cw = N * 0.98;
-  const collar = [
-    "M", f(cx - cw), f(topSide), "Q", f(cx), f(topMid + 0.02 * fh), f(cx + cw), f(topSide),
-    "L", f(cx + cw * 1.04), f(botSide), "Q", f(cx), f(botMid + 0.03 * fh), f(cx - cw * 1.04), f(botSide), "Z",
-  ].join(" ");
-  const gb: Geo = { ...g, y0: botSide - 0.02 * fh, N: cw * 1.04 };
-  const neck = ["Q", f(cx), f(botMid + 0.03 * fh), f(cx + cw * 1.04), f(gb.y0)].join(" ");
-  const closure = "M " + f(cx + cw * 0.35) + " " + f(botMid) + " Q " + f(cx + 0.95 * fw) + " " + f(botMid + 0.15 * fh) + " " + f(cx + 1.25 * fw) + " " + f(chinY + 1.25 * fh);
-  const knots: string[] = [];
-  for (let t = 0.12; t < 1; t += 0.22) {
-    const x0 = cx + cw * 0.35;
-    const y0 = botMid;
-    const x1 = cx + 0.95 * fw;
-    const y1 = botMid + 0.15 * fh;
-    const x2 = cx + 1.25 * fw;
-    const y2 = chinY + 1.25 * fh;
-    const x = (1 - t) ** 2 * x0 + 2 * (1 - t) * t * x1 + t * t * x2;
-    const y = (1 - t) ** 2 * y0 + 2 * (1 - t) * t * y1 + t * t * y2;
-    knots.push('<circle cx="' + f(x) + '" cy="' + f(y) + '" r="' + f(Math.max(1, fw * 0.018)) + '" fill="#f3f1ec" stroke="#bdb6a8" stroke-width="' + f(Math.max(0.4, fw * 0.004)) + '"/>');
+/** Person width (matte) in a row: [left, right] or null. */
+function rowExtent(ctx: OutfitContext, y: number): [number, number] | null {
+  const yi = Math.max(0, Math.min(ctx.height - 1, Math.round(y)));
+  let l = -1;
+  let r = -1;
+  for (let x = 0; x < ctx.width; x++) {
+    if (ctx.matte[yi * ctx.width + x] >= 128) {
+      if (l < 0) l = x;
+      r = x;
+    }
   }
-  return (
-    '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + " " + H + '"><defs>' +
-    commonDefs(g) +
-    '<linearGradient id="silk" x1="0" y1="0" x2="' + W + '" y2="0" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#d8d4cc"/>' +
-    '<stop offset="' + (Math.max(0.05, (cx - 1.3 * fw) / W)).toFixed(3) + '" stop-color="#ece9e3"/><stop offset="' + (cx / W).toFixed(3) + '" stop-color="#fbfaf7"/>' +
-    '<stop offset="' + (Math.min(0.95, (cx + 1.3 * fw) / W)).toFixed(3) + '" stop-color="#ece9e3"/><stop offset="1" stop-color="#d8d4cc"/></linearGradient>' +
-    '<linearGradient id="sheen" x1="0" y1="0" x2="1" y2="1"><stop offset="0.3" stop-color="#fff" stop-opacity="0"/><stop offset="0.5" stop-color="#fff" stop-opacity="0.55"/><stop offset="0.7" stop-color="#fff" stop-opacity="0"/></linearGradient>' +
-    '<linearGradient id="collarG" x1="' + f(cx - cw) + '" y1="0" x2="' + f(cx + cw) + '" y2="0" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#cfc9bd"/><stop offset="0.25" stop-color="#f1eee8"/><stop offset="0.5" stop-color="#fdfcf9"/><stop offset="0.75" stop-color="#f1eee8"/><stop offset="1" stop-color="#cfc9bd"/></linearGradient>' +
-    "</defs>" +
-    '<path d="' + bodyPath(gb, neck) + '" fill="url(#silk)"/>' +
-    '<path d="' + bodyPath(gb, neck) + '" fill="url(#sheen)" opacity="0.6"/>' +
-    '<g filter="url(#soft)" opacity="0.18" stroke="#8b8475" fill="none" stroke-width="' + f(fw * 0.035) + '">' +
-    '<path d="M ' + f(cx - 1.0 * fw) + " " + f(botMid + 0.4 * fh) + " Q " + f(cx - 0.7 * fw) + " " + f(botMid + 0.8 * fh) + " " + f(cx - 0.85 * fw) + " " + f(H) + '"/></g>' +
-    '<path d="' + closure + '" fill="none" stroke="#cbc4b6" stroke-width="' + f(Math.max(0.7, fw * 0.008)) + '"/>' +
-    knots.join("") +
-    '<g filter="url(#shadow)" opacity="0.45"><path d="' + collar + '" fill="#000" transform="translate(0,' + f(fh * 0.02) + ')"/></g>' +
-    '<path d="' + collar + '" fill="url(#collarG)" stroke="#c9c2b4" stroke-width="' + f(Math.max(0.6, fw * 0.006)) + '"/>' +
-    '<path d="M ' + f(cx) + " " + f(topMid + 0.01 * fh) + " L " + f(cx) + " " + f(botMid + 0.02 * fh) + '" stroke="#bdb5a6" stroke-width="' + f(Math.max(0.6, fw * 0.007)) + '"/>' +
-    "</svg>"
-  );
+  return l < 0 ? null : [l, r];
 }
 
-export function buildOutfitSvg(outfit: Exclude<OutfitId, "original">, g: Geo): string {
-  if (outfit === "shirt_white") return shirtSvg(g);
-  if (outfit === "vest") return vestSvg(g);
-  return aoDaiSvg(g);
+/** Neck width: contiguous skin run around cx just below the chin. */
+function neckWidth(ctx: OutfitContext, cx: number, chinY: number, skin: SkinModel | null): number {
+  const { width, geom, face } = ctx;
+  if (!skin) return face.width * 0.55;
+  const ws: number[] = [];
+  for (const fy of [0.06, 0.1, 0.14]) {
+    const y = Math.round(chinY + face.height * fy);
+    if (y < 0 || y >= ctx.height) continue;
+    const ok = (x: number) => {
+      const i = (y * width + x) * 3;
+      return isSkin(skin, geom[i], geom[i + 1], geom[i + 2]);
+    };
+    let L = Math.round(cx);
+    let R = L;
+    if (!ok(L)) continue;
+    while (L > 0 && ok(L - 1)) L--;
+    while (R < width - 1 && ok(R + 1)) R++;
+    ws.push(R - L + 1);
+  }
+  const w = ws.length ? median(ws) : face.width * 0.55;
+  return Math.max(face.width * 0.4, Math.min(face.width * 0.8, w));
+}
+
+/**
+ * Real chin line: the strongest skin→shadow luminance edge below the mouth on the centre column
+ * (the YuNet box bottom usually sits below the actual chin).
+ */
+export function findChinY(ctx: OutfitContext, cx: number): number {
+  const { width, height, geom, face } = ctx;
+  const eyeY = (face.eyeL.y + face.eyeR.y) / 2;
+  const mouthY = (face.mouthL.y + face.mouthR.y) / 2;
+  const E = Math.max(4, mouthY - eyeY);
+  const boxChin = face.y + face.height;
+  const y0 = Math.round(mouthY + 0.25 * E);
+  const y1 = Math.round(Math.min(height - 3, mouthY + 1.0 * E, boxChin + 0.05 * face.height));
+  const half = Math.max(2, Math.round(face.width * 0.12));
+  const rowLum: number[] = [];
+  for (let y = 0; y < height; y++) rowLum.push(0);
+  for (let y = Math.max(0, y0 - 3); y <= Math.min(height - 1, y1 + 3); y++) {
+    let s = 0;
+    let n = 0;
+    for (let x = Math.max(0, Math.round(cx) - half); x <= Math.min(width - 1, Math.round(cx) + half); x++) {
+      const i = (y * width + x) * 3;
+      s += lum(geom[i], geom[i + 1], geom[i + 2]);
+      n++;
+    }
+    rowLum[y] = n ? s / n : 0;
+  }
+  let best = -1;
+  let bestY = -1;
+  for (let y = Math.max(2, y0); y <= y1; y++) {
+    const d = (rowLum[y - 2] + rowLum[y - 1]) / 2 - (rowLum[y + 1] + rowLum[y + 2]) / 2;
+    if (d > best) {
+      best = d;
+      bestY = y;
+    }
+  }
+  if (bestY < 0 || best < 6) return Math.min(boxChin, mouthY + 0.55 * E);
+  return bestY;
+}
+
+/** First row below the chin where the centre column stops being neck skin (old clothing starts). */
+function findClothingStart(ctx: OutfitContext, cx: number, chinY: number, skin: SkinModel | null): number {
+  const { width, height, geom, face } = ctx;
+  if (!skin) return chinY + face.height * 0.25;
+  const half = Math.max(2, Math.round(face.width * 0.08));
+  let run = 0;
+  for (let y = Math.floor(chinY + face.height * 0.03); y < height; y++) {
+    let ok = 0;
+    let n = 0;
+    for (let x = Math.max(0, Math.round(cx) - half); x <= Math.min(width - 1, Math.round(cx) + half); x++) {
+      const i = (y * width + x) * 3;
+      if (isSkin(skin, geom[i], geom[i + 1], geom[i + 2])) ok++;
+      n++;
+    }
+    if (n && ok / n < 0.5) {
+      run++;
+      if (run >= 3) return y - 2;
+    } else run = 0;
+  }
+  return height;
 }
 
 export async function applyOutfit(ctx: OutfitContext, outfit: OutfitId): Promise<OutfitResult> {
   if (outfit === "original") return { applied: false, hairCoverage: 0 };
-  const { width: W, height: H, face } = ctx;
+  const tpl = await loadGarment(outfit);
+  const a = tpl.anchors;
+  const { width: W, height: H, face, fg, matte, geom, faceLock } = ctx;
   const fw = face.width;
   const fh = face.height;
-  const chinY = face.y + fh;
   const mouthX = (face.mouthL.x + face.mouthR.x) / 2;
   const cx = mouthX * 0.6 + (face.x + fw / 2) * 0.4;
-  const N = 0.3 * fw;
-  const y0 = chinY + 0.12 * fh;
-  const ys = chinY + 0.0 * fh;
+  const chinY = findChinY(ctx, cx);
 
   const warnings: string[] = [];
-  if (H - y0 < H * 0.12) {
+  if (H - chinY < H * 0.14) {
     warnings.push("Cằm quá sát mép dưới khung — không đủ chỗ hiển thị cổ áo. Hãy bấm “Tự sửa nhanh” hoặc chụp lùi xa hơn.");
   }
 
-  const skin = sampleColor(ctx, cx - fw * 0.12, chinY + fh * 0.03, cx + fw * 0.12, chinY + fh * 0.1);
-  const clothingStart = findClothingStart(ctx, cx, skin);
-  const vDefault = y0 + 0.3 * fh;
-  const vB = Math.max(y0 + 0.08 * fh, Math.min(vDefault, clothingStart - 0.03 * fh));
+  const skin = skinModel(ctx);
+  const neckW = neckWidth(ctx, cx, chinY, skin);
+  const clothingStart = findClothingStart(ctx, cx, chinY, skin);
 
-  const hair = buildHairMask(ctx);
+  // Person shoulder width from the real matte (clamped to anatomical range; if the person
+  // touches both frame edges the frame is narrower than the shoulders).
+  const ext = rowExtent(ctx, chinY + fh * 0.85);
+  let shoulderW = ext ? ext[1] - ext[0] : fw * 2.4;
+  if (ext && ext[0] <= 1 && ext[1] >= W - 2) shoulderW = Math.max(shoulderW, fw * 2.4);
+  shoulderW = Math.max(fw * 2.0, Math.min(fw * 3.0, shoulderW));
 
-  const geo: Geo = { W, H, cx, fw, fh, chinY, N, y0, vB, ys };
-  const svg = buildOutfitSvg(outfit, geo);
-  const { data: layer } = await sharp(Buffer.from(svg))
-    .resize(W, H, { fit: "fill" })
-    .ensureAlpha()
+  const tplShoulder = a.shoulderR - a.shoulderL;
+  const tplCavity = a.cavityR - a.cavityL;
+  const sShoulder = shoulderW / tplShoulder;
+  // The collar opening must hug the real neck: the neck decides the scale, the shoulders only nudge it.
+  const sNeck = (neckW * NECK_FIT[outfit]) / tplCavity;
+  const scale = Math.max(sNeck * 0.8, Math.min(sNeck * 1.15, sShoulder));
+
+  // Vertical: back-collar top just under the chin, but lift the garment so its V-notch is no lower
+  // than where the real neck skin ends (old collar) — no synthetic neck is ever generated.
+  const defaultNotch = chinY + COLLAR_TOP_FROM_CHIN[outfit] * fh + (a.notchY - a.collarTopY) * scale;
+  const notchTarget = Math.min(defaultNotch, Math.max(chinY + 0.14 * fh, clothingStart + 0.03 * fh));
+  const rw = Math.max(8, Math.round(tpl.width * scale));
+  const rh = Math.max(8, Math.round(tpl.height * scale));
+  const ox = Math.round(cx - a.cavityCx * scale);
+  const oy = Math.round(notchTarget - a.notchY * scale);
+  const notchOut = oy + a.notchY * scale;
+  const collarTopOut = oy + a.collarTopY * scale;
+  const cavL = ox + a.cavityL * scale;
+  const cavR = ox + a.cavityR * scale;
+
+  const { data: layer } = await sharp(tpl.rgba, { raw: { width: tpl.width, height: tpl.height, channels: 4 } })
+    .resize(rw, rh, { fit: "fill", kernel: "lanczos3" })
     .raw()
     .toBuffer({ resolveWithObject: true });
+  const behindL = await sharp(tpl.behind, { raw: { width: tpl.width, height: tpl.height, channels: 1 } })
+    .resize(rw, rh, { fit: "fill", kernel: "nearest" })
+    .extractChannel(0)
+    .raw()
+    .toBuffer();
 
-  // Zone used for occlusion measurement: collar + shoulders.
-  const zoneY0 = Math.floor(y0);
-  const zoneY1 = Math.min(H, Math.ceil(chinY + fh * 1.0));
-  let zone = 0;
-  let zoneHair = 0;
+  // Gentle exposure match: garments were shot at studio exposure; follow the portrait's key light.
+  let gain = 1;
+  if (skin) gain = Math.max(0.93, Math.min(1.04, Math.pow(skin.lum / 160, 0.25)));
+
+  const hair = buildHairMask(ctx);
+  // measured on the ORIGINAL silhouette (before the old clothing is painted out)
+  const leftTop = shoulderTopAt(ctx, cx - fw * 1.15, hair);
+  const rightTop = shoulderTopAt(ctx, cx + fw * 1.15, hair);
+
+  // Which person pixels stay IN FRONT of the garment: face, hair, everything above the neckline,
+  // and the real neck skin inside the collar opening. Everything else (old collar, old shirt,
+  // old shoulders) is painted out — it becomes background or is covered by the new garment.
+  const mouthY = (face.mouthL.y + face.mouthR.y) / 2;
+  const headLine = Math.min(chinY, mouthY); // head + ears; below it only skin/hair are kept
+  const headHalf = fw * 0.72;
+  const neckColHalf = Math.max((cavR - cavL) / 2, neckW / 2) + 0.04 * fw;
+  const over = Buffer.alloc(W * H);
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       const i = y * W + x;
-      const a = layer[i * 4 + 3] / 255;
-      if (a <= 0) continue;
-      const inZone = y >= zoneY0 && y < zoneY1 && ctx.matte[i] >= 128;
-      if (inZone) {
+      if (faceLock[i] || hair[i] || (y <= headLine && Math.abs(x - cx) <= headHalf)) {
+        over[i] = 255;
+        continue;
+      }
+      // below the ears: only real skin (jaw, neck) inside the neck column stays in front
+      // jaw → neck column: tapers from the jaw width (at the mouth line) to the real neck width
+      const tJ = Math.max(0, Math.min(1, (y - headLine) / Math.max(1, chinY + 0.08 * fh - headLine)));
+      const colHalf = fw * 0.5 * (1 - tJ) + neckColHalf * tJ;
+      if (skin && y < notchOut + 0.02 * fh) {
+        // The collar wraps the neck: skin is in front inside the opening / back band; where there is
+        // no garment it is kept only in the jaw→neck column (never stray old-clothing colours).
+        const u = x - ox;
+        const v = y - oy;
+        const inTpl = u >= 0 && u < rw && v >= 0 && v < rh;
+        const garmentOpaque = inTpl && layer[(v * rw + u) * 4 + 3] >= 128;
+        const behind = garmentOpaque && behindL[v * rw + u] > 0;
+        const allowed = behind || (!garmentOpaque && Math.abs(x - cx) <= colHalf);
+        // decontaminated colour (fg), so anti-aliased jaw edges are not rejected for old-bg tint
+        if (allowed && isSkin(skin, fg[i * 3], fg[i * 3 + 1], fg[i * 3 + 2])) over[i] = 255;
+      }
+    }
+  }
+  // soft (1 px) edge between kept skin and the garment
+  const overSoft = await sharp(over, { raw: { width: W, height: H, channels: 1 } }).blur(0.9).extractChannel(0).raw().toBuffer();
+
+  let zone = 0;
+  let zoneHair = 0;
+  const zoneY0 = Math.floor(chinY);
+  const zoneY1 = Math.min(H, Math.ceil(chinY + fh));
+  for (let y = 0; y < H; y++) {
+    const v = Math.min(rh - 1, y - oy); // replicate the bottom row if the frame is taller than the template
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      if (faceLock[i]) continue; // FACE LOCK — never touch
+      const u = x - ox;
+      let ga = 0;
+      let gr = 0;
+      let gg = 0;
+      let gb = 0;
+      if (u >= 0 && u < rw && v >= 0) {
+        const t = (v * rw + u) * 4;
+        ga = layer[t + 3] / 255;
+        gr = Math.min(255, layer[t] * gain);
+        gg = Math.min(255, layer[t + 1] * gain);
+        gb = Math.min(255, layer[t + 2] * gain);
+      }
+      if (y >= zoneY0 && y < zoneY1 && ga > 0.5 && matte[i] >= 128) {
         zone++;
         if (hair[i]) zoneHair++;
       }
-      if (ctx.faceLock[i]) continue; // FACE LOCK — never touch
-      const ga = hair[i] ? 0 : a;
-      if (ga <= 0) continue;
+      const keep = hair[i] || (y <= headLine && Math.abs(x - cx) <= headHalf) ? 1 : overSoft[i] / 255;
+      const pa = (matte[i] / 255) * keep;
+      const A = pa + ga * (1 - pa);
+      if (A <= 0.001) {
+        matte[i] = 0;
+        continue;
+      }
       const di = i * 3;
-      ctx.fg[di] = Math.round(layer[i * 4] * ga + ctx.fg[di] * (1 - ga));
-      ctx.fg[di + 1] = Math.round(layer[i * 4 + 1] * ga + ctx.fg[di + 1] * (1 - ga));
-      ctx.fg[di + 2] = Math.round(layer[i * 4 + 2] * ga + ctx.fg[di + 2] * (1 - ga));
+      fg[di] = Math.round((fg[di] * pa + gr * ga * (1 - pa)) / A);
+      fg[di + 1] = Math.round((fg[di + 1] * pa + gg * ga * (1 - pa)) / A);
+      fg[di + 2] = Math.round((fg[di + 2] * pa + gb * ga * (1 - pa)) / A);
+      matte[i] = Math.round(A * 255);
     }
   }
+
   const hairCoverage = zone ? zoneHair / zone : 0;
   if (hairCoverage > 0.1) {
     warnings.push(
       "Tóc dài đang che vai/cổ áo (" + Math.round(hairCoverage * 100) + "%) — trang phục được ghép phía sau tóc. Nếu chưa tự nhiên, hãy vén/buộc tóc gọn ra sau hoặc chọn “Giữ áo gốc”."
     );
   }
-
-  const leftTop = shoulderTopAt(ctx, cx - fw * 1.15, hair);
-  const rightTop = shoulderTopAt(ctx, cx + fw * 1.15, hair);
   if (leftTop != null && rightTop != null && Math.abs(leftTop - rightTop) > fh * 0.22) {
     warnings.push("Hai vai đang lệch/nghiêng — cổ áo có thể không cân. Hãy ngồi thẳng, hai vai ngang rồi chụp lại.");
   }
@@ -471,6 +571,6 @@ export async function applyOutfit(ctx: OutfitContext, outfit: OutfitId): Promise
     applied: true,
     warning: warnings.length ? warnings.join(" ") : undefined,
     hairCoverage,
-    geometry: { cx, chinY, neckHalf: N, collarTop: y0, vBottom: vB },
+    geometry: { cx, chinY, scale, collarTop: collarTopOut, notchY: notchOut, shoulderW, neckW, clothingStart },
   };
 }
