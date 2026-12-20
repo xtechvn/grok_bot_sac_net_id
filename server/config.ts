@@ -1,9 +1,36 @@
 import path from "node:path";
 import os from "node:os";
+import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const root = path.resolve(__dirname, "..");
+
+/** Repo root = nearest folder (walking up) containing package.json — works for tsx and dist/server. */
+function findRoot(start: string): string {
+  let dir = start;
+  for (let i = 0; i < 6; i++) {
+    if (fs.existsSync(path.join(dir, "package.json"))) return dir;
+    const up = path.dirname(dir);
+    if (up === dir) break;
+    dir = up;
+  }
+  return path.resolve(start, "..");
+}
+const root = findRoot(__dirname);
+
+/** TRUST_PROXY: unset/false → false (use socket address); true; hop count (e.g. 1); or Express preset/IP list. */
+export function parseTrustProxy(raw: string | undefined): boolean | number | string {
+  if (raw == null || raw.trim() === "" || raw.trim().toLowerCase() === "false" || raw.trim() === "0") {
+    return false;
+  }
+  const v = raw.trim();
+  if (v.toLowerCase() === "true") return true;
+  if (/^\d+$/.test(v)) return Number(v);
+  return v;
+}
+
+/** Documented local-dev default — ALWAYS set ADMIN_PASSWORD in production. */
+export const DEV_ADMIN_PASSWORD = "sacnet-admin-local";
 
 export const config = {
   port: Number(process.env.PORT || 3780),
@@ -20,6 +47,15 @@ export const config = {
   rateLimitWindowMs: 60 * 1000,
   rateLimitMax: Number(process.env.RATE_LIMIT_MAX || 60),
   timezone: "Asia/Ho_Chi_Minh",
+  modelsDir: process.env.MODELS_DIR || path.join(root, "models"),
+  trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
+  turnstileSiteKey: process.env.TURNSTILE_SITE_KEY || process.env.VITE_TURNSTILE_SITE_KEY || "",
+  adminPassword: process.env.ADMIN_PASSWORD || DEV_ADMIN_PASSWORD,
+  /** Optional static bearer token for scripts/integrations (Authorization: Bearer <ADMIN_TOKEN>). */
+  adminToken: process.env.ADMIN_TOKEN || "",
+  adminSessionTtlMs: Number(process.env.ADMIN_SESSION_TTL_MS || 12 * 60 * 60 * 1000),
+  /** Ordered print sheets are kept separately from the 15-min session TTL (default 24h). */
+  orderPrintTtlMs: Number(process.env.ORDER_PRINT_TTL_MS || 24 * 60 * 60 * 1000),
 };
 
 export type DocPresetId =
@@ -31,6 +67,7 @@ export type DocPresetId =
 
 export type OutfitId = "original" | "shirt_white" | "vest" | "ao_dai";
 export type BgColor = "#FFFFFF" | "#1F6FD1";
+export type SizeVariant = "3x4" | "4x6";
 
 export interface DocPreset {
   id: DocPresetId;
@@ -49,8 +86,15 @@ export interface DocPreset {
   maxFilenameChars: number | null;
   filename: string;
   perSheet: number;
-  headRatioMin?: number;
-  headRatioMax?: number;
+  /** Head height (crown → chin) as a fraction of frame height. */
+  headRatioMin: number;
+  headRatioMax: number;
+  /** Eye line height measured from the bottom edge, as a fraction of frame height. */
+  eyeRatioMin: number;
+  eyeRatioMax: number;
+  /** Size variants the customer can toggle (only "Ảnh thẻ phổ thông"). */
+  sizeVariants?: SizeVariant[];
+  sizeVariant?: SizeVariant;
   notes: string;
 }
 
@@ -71,6 +115,10 @@ export const DOC_PRESETS: Record<DocPresetId, DocPreset> = {
     maxFilenameChars: 20,
     filename: "gplx_3x4_chuan.jpg",
     perSheet: 8,
+    headRatioMin: 0.55,
+    headRatioMax: 0.75,
+    eyeRatioMin: 0.5,
+    eyeRatioMax: 0.7,
     notes: "Nền trắng, dung lượng < 700 KB, tên tệp ≤ 20 ký tự",
   },
   hochieu: {
@@ -91,6 +139,8 @@ export const DOC_PRESETS: Record<DocPresetId, DocPreset> = {
     perSheet: 4,
     headRatioMin: 0.7,
     headRatioMax: 0.8,
+    eyeRatioMin: 0.52,
+    eyeRatioMax: 0.68,
     notes: "Nền trắng, tỷ lệ đầu 70–80%, nhìn thẳng",
   },
   visa_us: {
@@ -108,8 +158,12 @@ export const DOC_PRESETS: Record<DocPresetId, DocPreset> = {
     maxKb: 240,
     maxFilenameChars: null,
     filename: "visa_us_5x5.jpg",
-    perSheet: 4,
-    notes: "600×600 px, < 240 KB, mắt đúng dải DS-160, không kính",
+    perSheet: 2,
+    headRatioMin: 0.5,
+    headRatioMax: 0.69,
+    eyeRatioMin: 0.56,
+    eyeRatioMax: 0.69,
+    notes: "600×600 px, < 240 KB, đầu 50–69%, mắt 56–69% từ đáy (DS-160)",
   },
   visa_asia: {
     id: "visa_asia",
@@ -127,7 +181,11 @@ export const DOC_PRESETS: Record<DocPresetId, DocPreset> = {
     maxFilenameChars: null,
     filename: "visa_nhat_35x45.jpg",
     perSheet: 6,
-    notes: "Nền trắng chuẩn",
+    headRatioMin: 0.71,
+    headRatioMax: 0.8,
+    eyeRatioMin: 0.52,
+    eyeRatioMax: 0.68,
+    notes: "Nền trắng, đầu 32–36 mm (71–80%)",
   },
   anh_the: {
     id: "anh_the",
@@ -145,9 +203,51 @@ export const DOC_PRESETS: Record<DocPresetId, DocPreset> = {
     maxFilenameChars: null,
     filename: "anh_the_chuan.jpg",
     perSheet: 8,
-    notes: "Chọn nền trắng hoặc xanh dương",
+    headRatioMin: 0.55,
+    headRatioMax: 0.75,
+    eyeRatioMin: 0.5,
+    eyeRatioMax: 0.7,
+    sizeVariants: ["3x4", "4x6"],
+    sizeVariant: "3x4",
+    notes: "Chọn cỡ 3×4 hoặc 4×6, nền trắng hoặc xanh dương",
   },
 };
+
+/** Normalise any client value to a supported size variant for a preset (undefined if none). */
+export function normalizeSizeVariant(presetId: DocPresetId, raw: unknown): SizeVariant | undefined {
+  const preset = DOC_PRESETS[presetId];
+  if (!preset?.sizeVariants) return undefined;
+  return raw === "4x6" ? "4x6" : "3x4";
+}
+
+/**
+ * Effective spec for a preset + optional size variant.
+ * "Ảnh thẻ phổ thông" supports 3×4 cm (8-up sheet) and 4×6 cm (4-up sheet).
+ */
+export function resolvePreset(presetId: DocPresetId, size?: SizeVariant | string | null): DocPreset {
+  const base = DOC_PRESETS[presetId];
+  if (!base) throw new Error("Unknown preset " + presetId);
+  if (!base.sizeVariants) return { ...base };
+  const variant = normalizeSizeVariant(presetId, size)!;
+  if (variant === "3x4") return { ...base, sizeVariant: "3x4" };
+  return {
+    ...base,
+    sizeVariant: "4x6",
+    sizeLabel: "4×6 cm",
+    aspect: "2:3",
+    aspectRatio: 2 / 3,
+    widthMm: 40,
+    heightMm: 60,
+    widthPx: 472,
+    heightPx: 709,
+    filename: "anh_the_4x6.jpg",
+    perSheet: 4,
+    headRatioMin: 0.6,
+    headRatioMax: 0.8,
+    eyeRatioMin: 0.52,
+    eyeRatioMax: 0.7,
+  };
+}
 
 export const PRINT_SHEET = {
   widthMm: 100,

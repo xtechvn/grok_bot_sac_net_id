@@ -7,6 +7,7 @@ export type DocPresetId =
 
 export type OutfitId = "original" | "shirt_white" | "vest" | "ao_dai";
 export type BgColor = "#FFFFFF" | "#1F6FD1";
+export type SizeVariant = "3x4" | "4x6";
 
 export interface DocPreset {
   id: DocPresetId;
@@ -16,7 +17,13 @@ export interface DocPreset {
   notes: string;
   allowBlueBg: boolean;
   perSheet: number;
+  sizeVariants?: SizeVariant[];
 }
+
+export const SIZE_VARIANTS: Record<SizeVariant, { label: string; aspect: DocPreset["aspect"]; perSheet: number }> = {
+  "3x4": { label: "3×4 cm", aspect: "3:4", perSheet: 8 },
+  "4x6": { label: "4×6 cm", aspect: "2:3", perSheet: 4 },
+};
 
 export const PRESETS: DocPreset[] = [
   {
@@ -42,9 +49,9 @@ export const PRESETS: DocPreset[] = [
     name: "Visa Mỹ (DS-160)",
     sizeLabel: "5×5 cm",
     aspect: "1:1",
-    notes: "600×600 px · < 240 KB · mắt đúng chuẩn · không kính · 4 ảnh / tờ",
+    notes: "600×600 px · < 240 KB · đầu 50–69% · mắt 56–69% · không kính · 2 ảnh / tờ",
     allowBlueBg: false,
-    perSheet: 4,
+    perSheet: 2,
   },
   {
     id: "visa_asia",
@@ -58,11 +65,12 @@ export const PRESETS: DocPreset[] = [
   {
     id: "anh_the",
     name: "Ảnh thẻ phổ thông (3×4 / 4×6)",
-    sizeLabel: "3×4 cm",
+    sizeLabel: "3×4 / 4×6 cm",
     aspect: "3:4",
-    notes: "Nền trắng hoặc xanh dương · 8 ảnh / tờ 10×15",
+    notes: "Chọn cỡ 3×4 (8 ảnh/tờ) hoặc 4×6 (4 ảnh/tờ) · nền trắng hoặc xanh",
     allowBlueBg: true,
     perSheet: 8,
+    sizeVariants: ["3x4", "4x6"],
   },
 ];
 

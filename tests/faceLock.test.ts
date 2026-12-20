@@ -1,78 +1,33 @@
 import { describe, expect, it } from "vitest";
-import sharp from "sharp";
-import {
-  estimateFaceBox,
-  processPortrait,
-  restoreFacePixels,
-  buildPersonMatte,
-} from "../server/services/imageProcess.js";
+import { buildFaceLockMask, processPortrait, restoreFacePixels } from "../server/services/imageProcess.js";
 import { makeTestPortrait } from "./helpers.js";
-// sharp used for metadata in e2e face-lock case
 
 describe("face lock — 0% facial pixel modification", () => {
-  it("restoreFacePixels copies original face bytes exactly", () => {
+  it("restoreFacePixels copies original face bytes exactly inside the mask", () => {
     const w = 20;
     const h = 20;
-    const rgba = Buffer.alloc(w * h * 4, 10);
-    const rgb = Buffer.alloc(w * h * 3, 200);
-    // mark face region in original
-    for (let y = 5; y < 15; y++) {
-      for (let x = 5; x < 15; x++) {
-        const i = (y * w + x) * 4;
-        rgba[i] = 11;
-        rgba[i + 1] = 22;
-        rgba[i + 2] = 33;
-        rgba[i + 3] = 255;
-      }
+    const orig = Buffer.alloc(w * h * 3, 33);
+    const out = Buffer.alloc(w * h * 3, 200);
+    const mask = buildFaceLockMask(w, h, { x: 5, y: 5, width: 10, height: 10 });
+    restoreFacePixels(out, orig, mask);
+    let locked = 0;
+    for (let i = 0; i < w * h; i++) {
+      if (mask[i]) {
+        locked++;
+        expect(out[i * 3]).toBe(33);
+      } else expect(out[i * 3]).toBe(200);
     }
-    restoreFacePixels(rgb, rgba, w, h, { x: 5, y: 5, width: 10, height: 10 });
-    for (let y = 5; y < 15; y++) {
-      for (let x = 5; x < 15; x++) {
-        const i = (y * w + x) * 3;
-        expect(rgb[i]).toBe(11);
-        expect(rgb[i + 1]).toBe(22);
-        expect(rgb[i + 2]).toBe(33);
-      }
-    }
+    expect(locked).toBeGreaterThan(60);
   });
 
-  it("person matte keeps face fully opaque", () => {
-    const face = { x: 40, y: 30, width: 80, height: 100 };
-    const matte = buildPersonMatte(200, 260, face);
-    for (let y = face.y; y < face.y + face.height; y++) {
-      for (let x = face.x; x < face.x + face.width; x++) {
-        expect(matte[y * 200 + x]).toBe(255);
-      }
-    }
-  });
-
-  it("end-to-end processing preserves face-mask region pixels", async () => {
-    const portrait = await makeTestPortrait({ width: 600, height: 800 });
-    const meta = await sharp(portrait).metadata();
-    const faceSrc = estimateFaceBox(meta.width!, meta.height!);
-
-    // Geometry-only baseline: process with no bg/outfit/light changes that could
-    // alter non-protected regions, then compare protected output face box.
-    const baseline = await processPortrait(portrait, {
-      presetId: "gplx",
-      bg: "#FFFFFF",
-      outfit: "original",
-      studioLight: false,
-      faceBox: faceSrc,
-    });
-
-    const heavilyProcessed = await processPortrait(portrait, {
-      presetId: "gplx",
-      bg: "#1F6FD1",
-      outfit: "vest",
-      studioLight: true,
-      faceBox: faceSrc,
-    });
-
-    // Pre-JPEG locked face RGB must be byte-identical (0% face modification)
-    expect(heavilyProcessed.outputFaceBox).toEqual(baseline.outputFaceBox);
-    expect(Buffer.compare(baseline.faceRegionRgb, heavilyProcessed.faceRegionRgb)).toBe(
-      0
-    );
+  it("bg / outfit / studio light never change locked face pixels (real YuNet face)", async () => {
+    const portrait = await makeTestPortrait({ fixture: "woman" });
+    const baseline = await processPortrait(portrait, { presetId: "anh_the", bg: "#FFFFFF", outfit: "original", studioLight: false });
+    const heavy = await processPortrait(portrait, { presetId: "anh_the", bg: "#1F6FD1", outfit: "vest", studioLight: true });
+    expect(heavy.outputFaceBox).toEqual(baseline.outputFaceBox);
+    expect(baseline.faceRegionRgb.length).toBeGreaterThan(3 * 5000);
+    expect(Buffer.compare(baseline.faceRegionRgb, heavy.faceRegionRgb)).toBe(0);
+    // and identical to the geometry-only crop (no smoothing / beautify / regeneration)
+    expect(Buffer.compare(heavy.faceRegionRgb, heavy.faceRegionGeometryRgb)).toBe(0);
   });
 });

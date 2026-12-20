@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { api, mediaSrc } from "../lib/api";
 
 interface Overview {
@@ -38,22 +38,91 @@ const FUNNEL_LABELS: Record<string, string> = {
 export function AdminPage() {
   const [data, setData] = useState<Overview | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [authed, setAuthed] = useState<boolean | null>(null);
+  const [password, setPassword] = useState("");
+  const [loggingIn, setLoggingIn] = useState(false);
 
   async function load() {
-    try {
-      const res = await api<Overview>("/api/admin/overview");
-      setData(res);
-      setError(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Không tải được admin.");
+    const res = await fetch("/api/admin/overview", { credentials: "same-origin" });
+    if (res.status === 401) {
+      setAuthed(false);
+      setData(null);
+      return;
     }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setError((body as { error?: string }).error || "Không tải được admin.");
+      return;
+    }
+    setAuthed(true);
+    setData(body as Overview);
+    setError(null);
   }
 
   useEffect(() => {
-    void load();
-    const t = setInterval(() => void load(), 8000);
-    return () => clearInterval(t);
+    void load().catch(() => setError("Không tải được admin."));
   }, []);
+
+  useEffect(() => {
+    if (!authed) return;
+    const t = setInterval(() => void load().catch(() => undefined), 8000);
+    return () => clearInterval(t);
+  }, [authed]);
+
+  async function login(e: React.FormEvent) {
+    e.preventDefault();
+    setLoggingIn(true);
+    try {
+      await api("/api/admin/login", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password }),
+      });
+      setPassword("");
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Đăng nhập thất bại.");
+    } finally {
+      setLoggingIn(false);
+    }
+  }
+
+  async function logout() {
+    await fetch("/api/admin/logout", { method: "POST", credentials: "same-origin" }).catch(() => undefined);
+    setAuthed(false);
+    setData(null);
+  }
+
+  if (authed !== true) {
+    return (
+      <div className="admin-page">
+        <section className="panel admin-login">
+          <h1 className="brand-name">Sắc Nét ID · Quản trị</h1>
+          {authed === null && !error ? (
+            <p className="lead">Đang kiểm tra phiên đăng nhập…</p>
+          ) : (
+            <form onSubmit={(e) => void login(e)}>
+              <label htmlFor="admin-pass">Mật khẩu quản trị</label>
+              <input
+                id="admin-pass"
+                type="password"
+                autoComplete="current-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+              />
+              <button type="submit" className="btn btn-primary" disabled={loggingIn || !password}>
+                {loggingIn ? "Đang đăng nhập…" : "Đăng nhập"}
+              </button>
+            </form>
+          )}
+          {error && <div className="error-banner">{error}</div>}
+          <a href="/">← Về trang chính</a>
+        </section>
+      </div>
+    );
+  }
 
   return (
     <div className="admin-page">
@@ -62,7 +131,10 @@ export function AdminPage() {
           <h1 className="brand-name">Sắc Nét ID</h1>
           <p className="brand-sub">Bảng KPI &amp; đơn in</p>
         </div>
-        <a href="/">← Về trang chính</a>
+        <div>
+          <a href="/">← Về trang chính</a>{" "}
+          <button type="button" className="btn-ghost" onClick={() => void logout()}>Đăng xuất</button>
+        </div>
       </header>
 
       {error && <div className="error-banner">{error}</div>}

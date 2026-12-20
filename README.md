@@ -134,3 +134,14 @@ Suite gồm:
 - `tests/` — Vitest + Supertest  
 
 Mọi xử lý ảnh chạy local trên máy chủ app — **0 chi phí API AI bên ngoài**.
+
+
+## Cập nhật QA đợt 2 (9 lỗi + Mobile/Performance)
+
+- **AI xử lý ảnh 100% local (ONNX, CPU):** YuNet (khuôn mặt + 5 điểm mốc) và MODNet (tách nền chân dung). Model tự tải về `models/` khi `npm install` (postinstall) hoặc lần chạy đầu, có kiểm tra SHA-256: `npm run models`. Chạy được trên Windows x64 / Linux / macOS (Node ≥ 20.9).
+- **Face Lock:** pixel trong elip khuôn mặt luôn giữ nguyên 100% so với ảnh gốc (chỉ cắt/thu phóng).
+- **Checklist 5/5 đo thật:** mặt nhìn thẳng (góc nghiêng mắt, lệch mũi), tỷ lệ đầu/mắt theo từng cổng, ánh sáng (độ sáng, tương phản, cân trái/phải, cháy sáng), nền (độ lệch màu, viền), file (kích thước, JPEG, dung lượng, tên tệp). "Tự sửa nhanh" chỉnh thẳng, cắt lại, cân sáng ngoài mặt, thay nền rồi đo lại — không ép 5/5.
+- **Tờ in 10×15 cm 300 DPI:** 3×4 xoay 90° (8 ảnh), 4×6 (4 ảnh), 3.5×4.5 (6 ảnh), 5×5 (2 ảnh); lề/khe luôn > 0, metadata density = 300.
+- **Admin:** `/admin` có màn hình đăng nhập; `/api/admin/*` trả 401 nếu thiếu cookie HttpOnly (POST `/api/admin/login`) hoặc `Authorization: Bearer <ADMIN_TOKEN>`. Mật khẩu mặc định khi dev: `sacnet-admin-local` — **bắt buộc đặt `ADMIN_PASSWORD` khi chạy thật**. Tờ in của đơn được lưu riêng tại `DATA_DIR/orders/<orderId>/` trong `ORDER_PRINT_TTL_MS` (mặc định 24h); ảnh gốc khách vẫn xóa sau 15 phút.
+- **Bảo mật:** `TRUST_PROXY` (mặc định `false`) — rate limit dùng `req.ip`, không tin header `X-Forwarded-For` giả. Turnstile: đặt `TURNSTILE_SECRET_KEY` + `TURNSTILE_SITE_KEY` để hiện widget.
+- **Hiệu năng:** model nạp 1 lần (singleton), giới hạn `ONNX_MAX_CONCURRENCY` (mặc định 2), ảnh làm việc tối đa 1800 px; trang admin tách bundle (`React.lazy`); bật gzip (`compression`). `npm run build` in kích thước bundle; `npm test` in thời gian xử lý warm.

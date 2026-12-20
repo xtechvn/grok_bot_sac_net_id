@@ -32,7 +32,7 @@ describe("rate limiting & KPI Vietnam time", () => {
     // 10:00 UTC → 17:00 +07
     expect(sample.startsWith("2024-01-15T17:00:00")).toBe(true);
 
-    const { app, deps, cleanup } = await createTestApp();
+    const { app, deps, cleanup } = await createTestApp({ adminToken: "kpi-admin-token" });
     try {
       const ev = await request(app)
         .post("/api/kpi")
@@ -51,7 +51,7 @@ describe("rate limiting & KPI Vietnam time", () => {
       expect(reject.body.report.portalName).toBe("GPLX DVC");
       expect(reject.body.report.at.endsWith("+07:00")).toBe(true);
 
-      const overview = await request(app).get("/api/admin/overview").expect(200);
+      const overview = await request(app).get("/api/admin/overview").set("Authorization", "Bearer kpi-admin-token").expect(200);
       expect(overview.body.funnel.page_view).toBeGreaterThanOrEqual(1);
       expect(overview.body.funnel.portal_reject_reported).toBeGreaterThanOrEqual(1);
       expect(overview.body.rejects[0].reason).toBe("Nền không đạt");

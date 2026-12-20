@@ -4,9 +4,11 @@ import {
   ASPECT_CSS,
   OUTFITS,
   PRESETS,
+  SIZE_VARIANTS,
   type BgColor,
   type DocPresetId,
   type OutfitId,
+  type SizeVariant,
 } from "../lib/presets";
 import { mediaSrc } from "../lib/api";
 
@@ -15,6 +17,8 @@ interface Props {
   busy: boolean;
   error: string | null;
   presetId: DocPresetId;
+  sizeVariant: SizeVariant;
+  onSize: (size: SizeVariant) => void | Promise<void>;
   outfit: OutfitId;
   bg: BgColor;
   studioLight: boolean;
@@ -33,6 +37,8 @@ export function Step2Normalize({
   busy,
   error,
   presetId,
+  sizeVariant,
+  onSize,
   outfit,
   bg,
   studioLight,
@@ -47,7 +53,7 @@ export function Step2Normalize({
   const [holding, setHolding] = useState(false);
   const [showBefore, setShowBefore] = useState(false);
   const preset = PRESETS.find((p) => p.id === presetId)!;
-  const aspect = ASPECT_CSS[preset.aspect];
+  const aspect = ASPECT_CSS[preset.sizeVariants ? SIZE_VARIANTS[sizeVariant].aspect : preset.aspect];
   const score = session.complianceScore;
   const after = session.afterUrl || session.previewUrl;
   const before = session.beforeUrl || session.previewUrl;
@@ -108,6 +114,24 @@ export function Step2Normalize({
         ))}
       </div>
 
+      {preset.sizeVariants && (
+        <div className="option-grid size-toggle" role="radiogroup" aria-label="Cỡ ảnh thẻ">
+          {preset.sizeVariants.map((s) => (
+            <button
+              key={s}
+              type="button"
+              role="radio"
+              aria-checked={sizeVariant === s}
+              className={"option " + (sizeVariant === s ? "active" : "")}
+              disabled={busy}
+              onClick={() => void onSize(s)}
+            >
+              {SIZE_VARIANTS[s].label} · {SIZE_VARIANTS[s].perSheet} ảnh/tờ
+            </button>
+          ))}
+        </div>
+      )}
+
       <div className="tabs" role="tablist">
         {(
           [
@@ -143,11 +167,8 @@ export function Step2Normalize({
               </button>
             ))}
           </div>
-          {outfit !== "original" && (
-            <p className="hint" style={{ marginTop: 8 }}>
-              Nếu vai bị nghiêng hoặc che khuất, hãy chọn “Giữ áo gốc” để giữ ảnh
-              sạch sẽ.
-            </p>
+          {outfit !== "original" && session.outfitWarning && (
+            <div className="warn-banner" role="status">{session.outfitWarning}</div>
           )}
         </>
       )}
@@ -198,7 +219,11 @@ export function Step2Normalize({
         ).map((item) => (
           <li key={item.id}>
             <span className={`dot ${item.ok ? "ok" : ""}`} />
-            {item.label}
+            <span>
+              {item.label}
+              {"detail" in item && item.detail && <small className="item-detail">{item.detail}</small>}
+              {"hint" in item && !item.ok && item.hint && <small className="item-hint">{item.hint}</small>}
+            </span>
           </li>
         ))}
       </ul>
@@ -209,8 +234,11 @@ export function Step2Normalize({
         disabled={busy}
         onClick={() => void onAutoFix()}
       >
-        Tự sửa nhanh về Đạt chuẩn 5/5
+        Tự sửa nhanh (chỉnh thẳng, cắt chuẩn, nền, ánh sáng)
       </button>
+      {session.autoFixActions && session.autoFixActions.length > 0 && (
+        <p className="hint">Đã tự sửa: {session.autoFixActions.join(" · ")}</p>
+      )}
 
       <button
         type="button"

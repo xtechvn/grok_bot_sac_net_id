@@ -1,73 +1,84 @@
 import path from "node:path";
 import os from "node:os";
 import fs from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import sharp from "sharp";
 import { createApp, type AppDeps } from "../server/app.js";
 import { SessionStore } from "../server/services/sessionStore.js";
 import { KpiStore } from "../server/services/kpiStore.js";
 import { OrderStore } from "../server/services/orderStore.js";
+import { OrderFileStore } from "../server/services/orderFiles.js";
 import { MemoryRateLimiter } from "../server/services/rateLimit.js";
 
-export async function makeTestPortrait(opts?: {
-  width?: number;
-  height?: number;
-  faceColor?: [number, number, number];
-}): Promise<Buffer> {
-  const w = opts?.width ?? 800;
-  const h = opts?.height ?? 1000;
-  const face = opts?.faceColor ?? [200, 160, 140];
-  const buf = Buffer.alloc(w * h * 3);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const i = (y * w + x) * 3;
-      // light gray bg
-      buf[i] = 220;
-      buf[i + 1] = 220;
-      buf[i + 2] = 225;
-    }
-  }
-  const cx = w / 2;
-  const cy = h * 0.36;
-  const rx = w * 0.2;
-  const ry = h * 0.17;
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const nx = (x - cx) / rx;
-      const ny = (y - cy) / ry;
-      if (nx * nx + ny * ny <= 1) {
-        const i = (y * w + x) * 3;
-        buf[i] = face[0];
-        buf[i + 1] = face[1];
-        buf[i + 2] = face[2];
-      }
-    }
-  }
-  // unique face pattern for lock tests + high-frequency detail (passes blur check)
-  for (let y = Math.round(cy - 10); y < Math.round(cy + 10); y++) {
-    for (let x = Math.round(cx - 40); x < Math.round(cx + 40); x++) {
-      const i = (y * w + x) * 3;
-      buf[i] = (x * 3 + y * 7) % 180;
-      buf[i + 1] = (x * 5) % 160;
-      buf[i + 2] = (y * 9) % 140;
-    }
-  }
-  // Checker / edge noise so Laplacian blur score stays healthy
-  for (let y = 0; y < h; y += 2) {
-    for (let x = 0; x < w; x += 2) {
-      const i = (y * w + x) * 3;
-      buf[i] = Math.min(255, buf[i] + ((x + y) % 2 === 0 ? 40 : 0));
-      buf[i + 1] = Math.min(255, buf[i + 1] + ((x + y) % 3 === 0 ? 25 : 0));
-    }
-  }
-  return sharp(buf, { raw: { width: w, height: h, channels: 3 } })
-    .jpeg({ quality: 95 })
+const here = path.dirname(fileURLToPath(import.meta.url));
+export const FIXTURES = {
+  woman: path.join(here, "fixtures", "portrait-woman.jpg"),
+  man: path.join(here, "fixtures", "portrait-man.jpg"),
+  nasa: path.join(here, "fixtures", "portrait-nasa-public-domain.jpg"),
+};
+
+export function readFixture(name: keyof typeof FIXTURES): Promise<Buffer> {
+  return fs.readFile(FIXTURES[name]);
+}
+
+/** A REAL portrait (fixture). Optional width/height → centre cover-crop (face stays in frame). */
+export async function makeTestPortrait(opts?: { width?: number; height?: number; fixture?: keyof typeof FIXTURES }): Promise<Buffer> {
+  const buf = await readFixture(opts?.fixture ?? "man");
+  if (!opts?.width && !opts?.height) return buf;
+  return sharp(buf)
+    .resize(opts.width ?? opts.height, opts.height ?? opts.width, { fit: "cover", position: "north" })
+    .jpeg({ quality: 92 })
     .toBuffer();
+}
+
+/** Images WITHOUT a human face — must always be rejected. */
+export async function makeNoFaceImages(): Promise<Record<string, Buffer>> {
+  const w = 800;
+  const h = 1000;
+  const mk = (fn: (x: number, y: number) => [number, number, number]) => {
+    const b = Buffer.alloc(w * h * 3);
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w; x++) {
+        const [r, g, bl] = fn(x, y);
+        const i = (y * w + x) * 3;
+        b[i] = r;
+        b[i + 1] = g;
+        b[i + 2] = bl;
+      }
+    return sharp(b, { raw: { width: w, height: h, channels: 3 } }).jpeg({ quality: 92 }).toBuffer();
+  };
+  let seed = 7;
+  const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff) * 255;
+  // the old fake "portrait" (skin ellipse + noise) that previously scored 5/5
+  const ellipse = (x: number, y: number): [number, number, number] => {
+    const nx = (x - w / 2) / (w * 0.2);
+    const ny = (y - h * 0.36) / (h * 0.17);
+    const n = (x + y) % 2 ? 40 : 0;
+    return nx * nx + ny * ny <= 1 ? [200 + (n ? 30 : 0), 160, 140] : [220, 220, 225];
+  };
+  return {
+    stripes: await mk((x, y) => {
+      const v = ((x >> 3) + (y >> 5)) % 2 ? 230 : 25;
+      const n = rnd() * 0.25;
+      return [v * 0.8 + n, v * 0.8 + n, v * 0.8 + n];
+    }),
+    solid: await mk(() => [120, 90, 160]),
+    blank: await mk(() => [255, 255, 255]),
+    noise: await mk(() => [rnd(), rnd(), rnd()]),
+    landscape: await mk((x, y) => (y < h * 0.45 ? [120 + y / 10, 170 + y / 12, 235] : [40 + ((x * 7 + y * 3) % 50), 120 + ((x + y) % 40), 40])),
+    fakeEllipsePortrait: await mk(ellipse),
+  };
 }
 
 export async function createTestApp(opts?: {
   rateLimitMax?: number;
   hmacSecret?: string;
   signedUrlTtlMs?: number;
+  trustProxy?: boolean | number | string;
+  adminPassword?: string;
+  adminToken?: string;
+  orderPrintTtlMs?: number;
+  sessionTtlMs?: number;
 }): Promise<{
   app: ReturnType<typeof createApp>;
   deps: AppDeps;
@@ -75,9 +86,10 @@ export async function createTestApp(opts?: {
   cleanup: () => Promise<void>;
 }> {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "sac-net-test-"));
-  const sessions = new SessionStore(path.join(tmpDir, "sessions"), 15 * 60 * 1000);
+  const sessions = new SessionStore(path.join(tmpDir, "sessions"), opts?.sessionTtlMs ?? 15 * 60 * 1000);
   const kpi = new KpiStore(path.join(tmpDir, "data"));
   const orders = new OrderStore(path.join(tmpDir, "data"));
+  const orderFiles = new OrderFileStore(path.join(tmpDir, "data", "orders"), opts?.orderPrintTtlMs ?? 24 * 60 * 60 * 1000);
   await sessions.ensureReady();
   await kpi.ensureReady();
   await orders.ensureReady();
@@ -86,10 +98,14 @@ export async function createTestApp(opts?: {
     sessions,
     kpi,
     orders,
+    orderFiles,
     rateLimiter,
     hmacSecret: opts?.hmacSecret ?? "test-secret",
     signedUrlTtlMs: opts?.signedUrlTtlMs ?? 10 * 60 * 1000,
     turnstileSecret: "",
+    trustProxy: opts?.trustProxy ?? false,
+    adminPassword: opts?.adminPassword ?? "test-admin-pass",
+    adminToken: opts?.adminToken ?? "",
   };
   const app = createApp(deps);
   return {

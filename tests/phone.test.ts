@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import request from "supertest";
 import { normalizePhone } from "../server/services/phone.js";
 import { createTestApp, makeTestPortrait } from "./helpers.js";
+import { stripExif } from "../server/services/imageProcess.js";
 
 describe("phone normalization & order idempotency", () => {
   it("normalizes +84, 84, and 0 prefixes", () => {
@@ -20,7 +21,7 @@ describe("phone normalization & order idempotency", () => {
     try {
       const session = await deps.sessions.createSession();
       const portrait = await makeTestPortrait();
-      await deps.sessions.writeFile(session.id, "original.jpg", portrait);
+      await deps.sessions.writeFile(session.id, "original.png", await stripExif(portrait));
 
       await request(app)
         .post("/api/process")

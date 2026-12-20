@@ -12,3 +12,5 @@ Thumbs.db
 uploads/
 temp/
 .vite/
+models/*.onnx
+models/*.part

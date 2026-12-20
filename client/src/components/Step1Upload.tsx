@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { compressImageFile } from "../lib/compress";
 
@@ -10,9 +10,66 @@ interface Props {
 
 const ACCEPT = ".jpg,.jpeg,.png,.webp,.heic,.heif,image/jpeg,image/png,image/webp,image/heic,image/heif";
 
+declare global {
+  interface Window {
+    turnstile?: {
+      render: (el: HTMLElement, opts: Record<string, unknown>) => string;
+      reset: (id?: string) => void;
+    };
+  }
+}
+
+const TURNSTILE_SRC = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+
+function loadTurnstile(): Promise<void> {
+  if (window.turnstile) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = TURNSTILE_SRC;
+    s.async = true;
+    s.defer = true;
+    s.onload = () => resolve();
+    s.onerror = () => reject(new Error("turnstile"));
+    document.head.appendChild(s);
+  });
+}
+
 export function Step1Upload({ onReady, onError, error }: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const cameraRef = useRef<HTMLInputElement>(null);
+  const widgetRef = useRef<HTMLDivElement>(null);
+  const widgetId = useRef<string | undefined>(undefined);
   const [busy, setBusy] = useState(false);
+  const [siteKey, setSiteKey] = useState<string>(import.meta.env.VITE_TURNSTILE_SITE_KEY || "");
+  const [turnstileToken, setTurnstileToken] = useState<string>("");
+
+  useEffect(() => {
+    void api<{ turnstileSiteKey: string | null }>("/api/config")
+      .then((c) => {
+        if (c.turnstileSiteKey) setSiteKey(c.turnstileSiteKey);
+      })
+      .catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (!siteKey || !widgetRef.current || widgetId.current) return;
+    let cancelled = false;
+    void loadTurnstile()
+      .then(() => {
+        if (cancelled || !widgetRef.current || !window.turnstile) return;
+        widgetId.current = window.turnstile.render(widgetRef.current, {
+          sitekey: siteKey,
+          size: "flexible",
+          callback: (t: string) => setTurnstileToken(t),
+          "expired-callback": () => setTurnstileToken(""),
+          "error-callback": () => setTurnstileToken(""),
+        });
+      })
+      .catch(() => onError("Không tải được bước xác minh. Kiểm tra mạng rồi thử lại."));
+    return () => {
+      cancelled = true;
+    };
+  }, [siteKey, onError]);
 
   async function handleFile(file: File | undefined) {
     if (!file) return;
@@ -33,8 +90,13 @@ export function Step1Upload({ onReady, onError, error }: Props) {
       }
 
       const compressed = await compressImageFile(file);
+      if (siteKey && !turnstileToken) {
+        onError("Vui lòng hoàn tất xác minh “Tôi không phải robot” rồi chọn ảnh lại.");
+        return;
+      }
       const body = new FormData();
       body.append("photo", compressed);
+      if (turnstileToken) body.append("turnstileToken", turnstileToken);
 
       const res = await api<{ sessionId: string; previewUrl: string }>(
         "/api/upload",
@@ -45,6 +107,12 @@ export function Step1Upload({ onReady, onError, error }: Props) {
       onError(e instanceof Error ? e.message : "Không tải được ảnh.");
     } finally {
       setBusy(false);
+      if (siteKey && window.turnstile) {
+        window.turnstile.reset(widgetId.current);
+        setTurnstileToken("");
+      }
+      if (inputRef.current) inputRef.current.value = "";
+      if (cameraRef.current) cameraRef.current.value = "";
     }
   }
 
@@ -81,14 +149,27 @@ export function Step1Upload({ onReady, onError, error }: Props) {
         khung, nền và trang phục.
       </p>
 
+      {/* Primary picker: NO capture attribute → iOS Safari / Zalo show "Thư viện ảnh" + "Chụp ảnh" */}
       <input
         ref={inputRef}
         type="file"
         accept={ACCEPT}
-        capture="user"
         hidden
+        data-testid="library-input"
         onChange={(e) => void handleFile(e.target.files?.[0])}
       />
+      {/* Secondary: open the front camera directly */}
+      <input
+        ref={cameraRef}
+        type="file"
+        accept="image/*"
+        capture="user"
+        hidden
+        data-testid="camera-input"
+        onChange={(e) => void handleFile(e.target.files?.[0])}
+      />
+
+      {siteKey && <div ref={widgetRef} className="turnstile-box" />}
 
       <button
         type="button"
@@ -96,7 +177,16 @@ export function Step1Upload({ onReady, onError, error }: Props) {
         disabled={busy}
         onClick={() => inputRef.current?.click()}
       >
-        {busy ? "Đang xử lý…" : "Chụp / Chọn ảnh từ thư viện"}
+        {busy ? "Đang xử lý…" : "Chọn ảnh từ thư viện"}
+      </button>
+
+      <button
+        type="button"
+        className="btn btn-secondary"
+        disabled={busy}
+        onClick={() => cameraRef.current?.click()}
+      >
+        Chụp ảnh bằng camera trước
       </button>
 
       <button

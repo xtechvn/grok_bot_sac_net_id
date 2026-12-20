@@ -6,6 +6,7 @@ import type { DocPresetId } from "../lib/presets";
 interface Props {
   session: SessionState;
   presetId: DocPresetId;
+  sizeVariant?: string;
   onBack: () => void;
   onExported: (url: string, filename: string) => void;
 }
@@ -18,7 +19,7 @@ const AREAS = [
   "Trung tâm Hà Đông",
 ] as const;
 
-export function Step3Output({ session, presetId, onBack, onExported }: Props) {
+export function Step3Output({ session, presetId, sizeVariant, onBack, onExported }: Props) {
   const [exporting, setExporting] = useState(false);
   const [ordering, setOrdering] = useState(false);
   const [exportMeta, setExportMeta] = useState<{
@@ -69,7 +70,7 @@ export function Step3Output({ session, presetId, onBack, onExported }: Props) {
       }>("/api/export", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionId: session.sessionId, presetId }),
+        body: JSON.stringify({ sessionId: session.sessionId, presetId, sizeVariant }),
       });
       setExportMeta(res);
       onExported(res.url, res.filename);
@@ -129,6 +130,7 @@ export function Step3Output({ session, presetId, onBack, onExported }: Props) {
           recipientName,
           phone,
           idempotencyKey,
+          sizeVariant,
         }),
       });
       setOrderDone({

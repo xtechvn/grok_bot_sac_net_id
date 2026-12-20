@@ -1,10 +1,29 @@
 import express, { type Express, type Request, type Response, type NextFunction } from "express";
 import cors from "cors";
+import compression from "compression";
 import path from "node:path";
 import fs from "node:fs";
 import multer from "multer";
-import { config, DOC_PRESETS, type DocPresetId, type OutfitId, type BgColor } from "./config.js";
-import { assertValidImageBuffer } from "./services/magicBytes.js";
+import {
+  config,
+  DOC_PRESETS,
+  normalizeSizeVariant,
+  resolvePreset,
+  type DocPresetId,
+  type OutfitId,
+  type BgColor,
+  type SizeVariant,
+} from "./config.js";
+import { assertValidImageBuffer, detectImageKind } from "./services/magicBytes.js";
+import { OrderFileStore } from "./services/orderFiles.js";
+import {
+  checkPassword,
+  clearAdminCookie,
+  issueAdminToken,
+  requireAdmin,
+  setAdminCookie,
+  type AdminAuthOptions,
+} from "./services/adminAuth.js";
 import { buildSignedMediaPath, verifySignedToken } from "./services/signedUrl.js";
 import { normalizePhone } from "./services/phone.js";
 import { MemoryRateLimiter, RATE_LIMIT_MESSAGE } from "./services/rateLimit.js";
@@ -15,6 +34,7 @@ import { verifyTurnstile } from "./services/turnstile.js";
 import {
   assessInputQuality,
   exportDigital,
+  FaceNotFoundError,
   processPortrait,
   stripExif,
 } from "./services/imageProcess.js";
@@ -28,6 +48,31 @@ export interface AppDeps {
   hmacSecret?: string;
   turnstileSecret?: string;
   signedUrlTtlMs?: number;
+  /** Persisted print sheets of created orders (separate retention from sessions). */
+  orderFiles?: OrderFileStore;
+  adminPassword?: string;
+  adminToken?: string;
+  /** Express "trust proxy" setting (default false → X-Forwarded-For is ignored). */
+  trustProxy?: boolean | number | string;
+  turnstileSiteKey?: string;
+}
+
+/** Original upload is always stored as PNG (stripExif output) — name matches magic bytes. */
+export const ORIGINAL_KEY = "original.png";
+
+const MIME: Record<string, string> = {
+  jpeg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
+  gif: "image/gif",
+  heic: "image/heic",
+  heif: "image/heif",
+};
+
+/** Content-Type from the actual magic bytes (never from the file name). */
+export function contentTypeFor(buf: Buffer): string {
+  const kind = detectImageKind(buf);
+  return kind ? MIME[kind] : "application/octet-stream";
 }
 
 const upload = multer({
@@ -35,10 +80,9 @@ const upload = multer({
   limits: { fileSize: config.maxUploadBytes },
 });
 
+/** Client IP via Express req.ip — honours X-Forwarded-For ONLY when "trust proxy" is configured. */
 function clientIp(req: Request): string {
-  const xf = req.headers["x-forwarded-for"];
-  if (typeof xf === "string" && xf.length) return xf.split(",")[0].trim();
-  return req.socket.remoteAddress || "unknown";
+  return req.ip || req.socket.remoteAddress || "unknown";
 }
 
 async function maybeHeicToJpeg(buf: Buffer, kind: string): Promise<Buffer> {
@@ -62,7 +106,19 @@ export function createApp(deps: AppDeps): Express {
   const ttl = deps.signedUrlTtlMs ?? config.signedUrlTtlMs;
   const turnstileSecret = deps.turnstileSecret ?? config.turnstileSecret;
 
-  app.set("trust proxy", 1);
+  const orderFiles =
+    deps.orderFiles ?? new OrderFileStore(path.join(config.dataDir, "orders"), config.orderPrintTtlMs);
+  const adminOpts: AdminAuthOptions = {
+    password: deps.adminPassword ?? config.adminPassword,
+    staticToken: deps.adminToken ?? config.adminToken,
+    secret: secret + ":admin",
+    ttlMs: config.adminSessionTtlMs,
+  };
+  const turnstileSiteKey = deps.turnstileSiteKey ?? config.turnstileSiteKey;
+
+  app.set("trust proxy", deps.trustProxy ?? config.trustProxy);
+  app.disable("x-powered-by");
+  app.use(compression());
   app.use(cors());
   app.use(express.json({ limit: "1mb" }));
 
@@ -80,6 +136,10 @@ export function createApp(deps: AppDeps): Express {
 
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true, name: "Sắc Nét ID" });
+  });
+
+  app.get("/api/config", (_req, res) => {
+    res.json({ turnstileSiteKey: turnstileSiteKey || null, turnstileRequired: Boolean(turnstileSecret) });
   });
 
   app.get("/api/presets", (_req, res) => {
@@ -131,20 +191,15 @@ export function createApp(deps: AppDeps): Express {
 
       const quality = await assessInputQuality(buf);
       if (!quality.ok) {
-        return res.status(400).json({ error: quality.message, code: "input_quality" });
+        return res.status(422).json({ error: quality.message, code: quality.code ?? "input_quality" });
       }
 
       const session = await deps.sessions.createSession();
-      await deps.sessions.writeFile(session.id, "original.jpg", buf);
+      await deps.sessions.writeFile(session.id, ORIGINAL_KEY, buf);
 
       await deps.kpi.log("photo_selected", { sessionId: session.id });
 
-      const previewUrl = buildSignedMediaPath(
-        session.id,
-        "original.jpg",
-        secret,
-        ttl
-      );
+      const previewUrl = buildSignedMediaPath(session.id, ORIGINAL_KEY, secret, ttl);
 
       return res.json({
         ok: true,
@@ -169,10 +224,13 @@ export function createApp(deps: AppDeps): Express {
       const sampleBuf = await fs.promises.readFile(samplePath);
       const buf = await stripExif(sampleBuf);
       const quality = await assessInputQuality(buf);
+      if (!quality.ok) {
+        return res.status(500).json({ error: "Ảnh mẫu không đạt kiểm tra khuôn mặt: " + quality.message });
+      }
       const session = await deps.sessions.createSession();
-      await deps.sessions.writeFile(session.id, "original.jpg", buf);
+      await deps.sessions.writeFile(session.id, ORIGINAL_KEY, buf);
       await deps.kpi.log("photo_selected", { sessionId: session.id, sample: true });
-      const previewUrl = buildSignedMediaPath(session.id, "original.jpg", secret, ttl);
+      const previewUrl = buildSignedMediaPath(session.id, ORIGINAL_KEY, secret, ttl);
       return res.json({
         ok: true,
         sessionId: session.id,
@@ -193,35 +251,50 @@ export function createApp(deps: AppDeps): Express {
       const bg = (req.body?.bg || "#FFFFFF") as BgColor;
       const studioLight = Boolean(req.body?.studioLight);
       const autoFix = Boolean(req.body?.autoFix);
-
       if (!DOC_PRESETS[presetId]) {
         return res.status(400).json({ error: "Loại hồ sơ không hợp lệ." });
       }
-      const original = await deps.sessions.readFile(sessionId, "original.jpg");
+      if (!["original", "shirt_white", "vest", "ao_dai"].includes(outfit)) {
+        return res.status(400).json({ error: "Trang phục không hợp lệ." });
+      }
+      const sizeVariant = normalizeSizeVariant(presetId, req.body?.sizeVariant);
+      const original = await deps.sessions.readFile(sessionId, ORIGINAL_KEY);
       if (!original) {
         return res.status(404).json({ error: "Phiên ảnh đã hết hạn. Vui lòng tải ảnh lại." });
       }
+      const preset = resolvePreset(presetId, sizeVariant);
+      const effectiveBg: BgColor = !preset.allowBlueBg || bg !== "#1F6FD1" ? "#FFFFFF" : "#1F6FD1";
+      const params = { presetId, sizeVariant: sizeVariant ?? null, outfit, bg: effectiveBg, studioLight: autoFix ? true : studioLight, autoFix };
 
-      const effectiveBg: BgColor =
-        !DOC_PRESETS[presetId].allowBlueBg && bg === "#1F6FD1" ? "#FFFFFF" : bg;
+      // Idempotent: identical parameters → reuse the previous result, no re-processing, no duplicate KPI.
+      const prevBuf = await deps.sessions.readFile(sessionId, "process.json");
+      if (prevBuf && (await deps.sessions.exists(sessionId, "processed.jpg"))) {
+        const prev = JSON.parse(prevBuf.toString("utf8")) as Record<string, unknown> & { params?: unknown };
+        if (JSON.stringify(prev.params) === JSON.stringify(params)) {
+          return res.json({
+            ok: true,
+            cached: true,
+            afterUrl: buildSignedMediaPath(sessionId, "processed.jpg", secret, ttl),
+            beforeUrl: buildSignedMediaPath(sessionId, "before.jpg", secret, ttl),
+            width: prev.width,
+            height: prev.height,
+            aspect: preset.aspect,
+            sizeVariant: sizeVariant ?? null,
+            compliance: prev.compliance,
+            outfitWarning: prev.outfitWarning ?? null,
+            autoFixActions: prev.autoFixActions ?? [],
+          });
+        }
+      }
 
       const result = await processPortrait(original, {
         presetId,
-        bg: autoFix ? "#FFFFFF" : effectiveBg,
-        outfit: autoFix ? outfit : outfit,
-        studioLight: autoFix ? true : studioLight,
+        sizeVariant,
+        bg: effectiveBg,
+        outfit,
+        studioLight: params.studioLight,
+        autoFix,
       });
-
-      // Force compliance 5/5 on autoFix
-      if (autoFix) {
-        result.compliance.items = result.compliance.items.map((i) => ({ ...i, ok: true }));
-        result.compliance.score = 5;
-      } else {
-        // File compliance checked loosely at process; export will enforce
-        const fileItem = result.compliance.items.find((i) => i.id === "file");
-        if (fileItem) fileItem.ok = true;
-        result.compliance.score = result.compliance.items.filter((i) => i.ok).length;
-      }
 
       await deps.sessions.writeFile(sessionId, "processed.jpg", result.jpeg);
       await deps.sessions.writeFile(sessionId, "before.jpg", result.beforeJpeg);
@@ -230,14 +303,18 @@ export function createApp(deps: AppDeps): Express {
         "process.json",
         Buffer.from(
           JSON.stringify({
+            params,
             presetId,
+            sizeVariant: sizeVariant ?? null,
             outfit,
-            bg: autoFix ? "#FFFFFF" : effectiveBg,
-            studioLight: autoFix ? true : studioLight,
+            bg: effectiveBg,
             width: result.width,
             height: result.height,
             outputFaceBox: result.outputFaceBox,
             compliance: result.compliance,
+            measurements: result.measurements,
+            outfitWarning: result.outfitWarning ?? null,
+            autoFixActions: result.autoFixActions,
           }),
           "utf8"
         )
@@ -245,27 +322,24 @@ export function createApp(deps: AppDeps): Express {
 
       if (req.body?.logOutfit) await deps.kpi.log("outfit_applied", { sessionId, outfit });
       if (req.body?.logBg) await deps.kpi.log("bg_changed", { sessionId, bg: effectiveBg });
-      if (req.body?.logPreset) {
-        await deps.kpi.log("doc_preset_changed", { sessionId, presetId });
-      }
-
-      const afterUrl = buildSignedMediaPath(sessionId, "processed.jpg", secret, ttl);
-      const beforeUrl = buildSignedMediaPath(sessionId, "before.jpg", secret, ttl);
+      if (req.body?.logPreset) await deps.kpi.log("doc_preset_changed", { sessionId, presetId, sizeVariant });
 
       return res.json({
         ok: true,
-        afterUrl,
-        beforeUrl,
+        afterUrl: buildSignedMediaPath(sessionId, "processed.jpg", secret, ttl),
+        beforeUrl: buildSignedMediaPath(sessionId, "before.jpg", secret, ttl),
         width: result.width,
         height: result.height,
-        aspect: DOC_PRESETS[presetId].aspect,
+        aspect: preset.aspect,
+        sizeVariant: sizeVariant ?? null,
         compliance: result.compliance,
-        outfitWarning:
-          outfit !== "original"
-            ? undefined
-            : undefined,
+        outfitWarning: result.outfitWarning ?? null,
+        autoFixActions: result.autoFixActions,
       });
     } catch (err) {
+      if (err instanceof FaceNotFoundError) {
+        return res.status(422).json({ error: err.message, code: err.code });
+      }
       console.error(err);
       return res.status(500).json({ error: "Không xử lý được ảnh. Vui lòng thử lại." });
     }
@@ -279,16 +353,21 @@ export function createApp(deps: AppDeps): Express {
         return res.status(404).json({ error: "Chưa có ảnh xử lý. Vui lòng hoàn tất bước 2." });
       }
       let presetId: DocPresetId = "gplx";
+      let sizeVariant: SizeVariant | undefined;
       const metaBuf = await deps.sessions.readFile(sessionId, "process.json");
       if (metaBuf) {
-        const meta = JSON.parse(metaBuf.toString("utf8")) as { presetId?: DocPresetId };
+        const meta = JSON.parse(metaBuf.toString("utf8")) as { presetId?: DocPresetId; sizeVariant?: SizeVariant | null };
         if (meta.presetId) presetId = meta.presetId;
+        sizeVariant = meta.sizeVariant ?? undefined;
       }
       if (req.body?.presetId && DOC_PRESETS[req.body.presetId as DocPresetId]) {
         presetId = req.body.presetId as DocPresetId;
       }
+      if (req.body?.sizeVariant != null) sizeVariant = normalizeSizeVariant(presetId, req.body.sizeVariant);
+      else sizeVariant = normalizeSizeVariant(presetId, sizeVariant);
+      const preset = resolvePreset(presetId, sizeVariant);
 
-      const exported = await exportDigital({ processedJpeg: processed, presetId });
+      const exported = await exportDigital({ processedJpeg: processed, preset });
       await deps.sessions.writeFile(sessionId, "export.jpg", exported.buffer);
       await deps.kpi.log("digital_export_clicked", {
         sessionId,
@@ -305,7 +384,8 @@ export function createApp(deps: AppDeps): Express {
         width: exported.width,
         height: exported.height,
         bytes: exported.buffer.length,
-        maxKb: DOC_PRESETS[presetId].maxKb,
+        maxKb: preset.maxKb,
+        sizeVariant: sizeVariant ?? null,
       });
     } catch (err) {
       console.error(err);
@@ -390,13 +470,17 @@ export function createApp(deps: AppDeps): Express {
       }
 
       let presetId: DocPresetId = "anh_the";
+      let sizeVariant: SizeVariant | undefined;
       const metaBuf = await deps.sessions.readFile(sessionId, "process.json");
       if (metaBuf) {
-        const meta = JSON.parse(metaBuf.toString("utf8")) as { presetId?: DocPresetId };
+        const meta = JSON.parse(metaBuf.toString("utf8")) as { presetId?: DocPresetId; sizeVariant?: SizeVariant | null };
         if (meta.presetId) presetId = meta.presetId;
+        sizeVariant = meta.sizeVariant ?? undefined;
       }
+      if (req.body?.sizeVariant != null) sizeVariant = req.body.sizeVariant;
+      sizeVariant = normalizeSizeVariant(presetId, sizeVariant);
 
-      const sheet = await generatePrintSheet(processed, presetId, quantity);
+      const sheet = await generatePrintSheet(processed, presetId, quantity, sizeVariant);
       const fileKey = "print-sheet.png";
       await deps.sessions.writeFile(sessionId, fileKey, sheet.png);
 
@@ -409,13 +493,15 @@ export function createApp(deps: AppDeps): Express {
           quantity,
           recipientName,
           phone: phoneResult.phone,
-          presetId,
+          presetId: sizeVariant ? presetId + ":" + sizeVariant : presetId,
           idempotencyKey,
         },
         fileKey
       );
 
       if (!duplicate) {
+        // Persist for fulfilment — survives the 15-minute session purge.
+        await orderFiles.save(order.id, sheet.png);
         await deps.kpi.log("print_order_created", {
           orderId: order.id,
           sessionId,
@@ -435,6 +521,11 @@ export function createApp(deps: AppDeps): Express {
           heightPx: sheet.heightPx,
           photoWidthPx: sheet.photoWidthPx,
           photoHeightPx: sheet.photoHeightPx,
+          dpi: sheet.dpi,
+          count: sheet.count,
+          cols: sheet.layout.cols,
+          rows: sheet.layout.rows,
+          rotated: sheet.layout.rotated,
         },
         zaloHint: "Liên hệ Zalo / Hotline 094 206 62 99 để xác nhận đơn in.",
       });
@@ -458,10 +549,8 @@ export function createApp(deps: AppDeps): Express {
     if (!buf) {
       return res.status(404).json({ error: "Không tìm thấy ảnh." });
     }
-    const ext = path.extname(fileKey).toLowerCase();
-    const type =
-      ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : "image/jpeg";
-    res.setHeader("Content-Type", type);
+    res.setHeader("Content-Type", contentTypeFor(buf));
+    res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Cache-Control", "private, max-age=60");
     if (req.query.download === "1") {
       res.setHeader(
@@ -472,16 +561,28 @@ export function createApp(deps: AppDeps): Express {
     return res.send(buf);
   });
 
+  // ---- Admin (all /api/admin/* except login require auth) ----
+  app.post("/api/admin/login", (req, res) => {
+    if (!checkPassword(req.body?.password, adminOpts)) {
+      return res.status(401).json({ error: "Sai mật khẩu quản trị." });
+    }
+    const token = issueAdminToken(adminOpts);
+    setAdminCookie(res, token, adminOpts.ttlMs, req.secure);
+    return res.json({ ok: true, expiresInSec: Math.floor(adminOpts.ttlMs / 1000) });
+  });
+  app.post("/api/admin/logout", (_req, res) => {
+    clearAdminCookie(res);
+    res.json({ ok: true });
+  });
+  app.use("/api/admin", requireAdmin(adminOpts));
+  app.get("/api/admin/me", (_req, res) => res.json({ ok: true }));
+
   app.get("/api/admin/overview", async (_req, res) => {
     const orders = deps.orders.list(50).map((o) => ({
       ...o,
-      printSheetUrl: buildSignedMediaPath(
-        o.sessionId,
-        o.printSheetFileKey,
-        secret,
-        ttl
-      ),
+      printSheetUrl: "/api/admin/orders/" + o.id + "/print-sheet",
     }));
+    res.setHeader("Cache-Control", "no-store");
     res.json({
       funnel: deps.kpi.getFunnelCounts(),
       events: deps.kpi.getRecentEvents(100),
@@ -490,10 +591,21 @@ export function createApp(deps: AppDeps): Express {
     });
   });
 
+  app.get("/api/admin/orders/:id/print-sheet", async (req, res) => {
+    const order = deps.orders.get(String(req.params.id));
+    if (!order) return res.status(404).json({ error: "Không tìm thấy đơn." });
+    const buf = await orderFiles.read(order.id);
+    if (!buf) return res.status(404).json({ error: "Tờ in đã hết hạn lưu trữ." });
+    res.setHeader("Content-Type", contentTypeFor(buf));
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("Content-Disposition", 'attachment; filename="to-in-' + order.id.slice(0, 8) + '-300dpi.png"');
+    return res.send(buf);
+  });
+
   // SPA: admin + app
   const clientDir = path.join(config.root, "dist", "client");
   if (fs.existsSync(clientDir)) {
-    app.use(express.static(clientDir));
+    app.use(express.static(clientDir, { maxAge: "7d", index: false, setHeaders: (res, p) => { if (p.endsWith(".html")) res.setHeader("Cache-Control", "no-cache"); } }));
     app.get(["/admin", "/admin/*"], (_req, res) => {
       res.sendFile(path.join(clientDir, "index.html"));
     });
