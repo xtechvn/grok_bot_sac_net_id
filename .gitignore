@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.tmp/
+.tmp-sessions/
+coverage/
+.env
+.env.local
+*.log
+.DS_Store
+Thumbs.db
+uploads/
+temp/
+.vite/
