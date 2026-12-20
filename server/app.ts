@@ -26,7 +26,7 @@ import {
 } from "./services/adminAuth.js";
 import { buildSignedMediaPath, verifySignedToken } from "./services/signedUrl.js";
 import { normalizePhone } from "./services/phone.js";
-import { MemoryRateLimiter, RATE_LIMIT_MESSAGE } from "./services/rateLimit.js";
+import { type RateLimiter, RATE_LIMIT_MESSAGE } from "./services/rateLimit.js";
 import { SessionStore } from "./services/sessionStore.js";
 import { KpiStore } from "./services/kpiStore.js";
 import { OrderStore, type DeliveryArea, type DeliveryMode } from "./services/orderStore.js";
@@ -44,7 +44,9 @@ export interface AppDeps {
   sessions: SessionStore;
   kpi: KpiStore;
   orders: OrderStore;
-  rateLimiter: MemoryRateLimiter;
+  rateLimiter: RateLimiter;
+  /** Reports active storage backends (shown in /api/health). */
+  getStorageBackend?: () => { db: "mongodb" | "file"; rateLimit: "redis" | "memory" };
   hmacSecret?: string;
   turnstileSecret?: string;
   signedUrlTtlMs?: number;
@@ -123,9 +125,9 @@ export function createApp(deps: AppDeps): Express {
   app.use(express.json({ limit: "1mb" }));
 
   // Rate limit API (skip static / health)
-  app.use("/api", (req, res, next) => {
+  app.use("/api", async (req, res, next) => {
     if (req.path === "/health") return next();
-    const result = deps.rateLimiter.check(clientIp(req));
+    const result = await deps.rateLimiter.check(clientIp(req));
     res.setHeader("X-RateLimit-Remaining", String(result.remaining));
     if (!result.allowed) {
       res.setHeader("Retry-After", String(result.retryAfterSec));
@@ -135,7 +137,11 @@ export function createApp(deps: AppDeps): Express {
   });
 
   app.get("/api/health", (_req, res) => {
-    res.json({ ok: true, name: "Sắc Nét ID" });
+    res.json({
+      ok: true,
+      name: "Sắc Nét ID",
+      storageBackend: deps.getStorageBackend?.() ?? { db: "file", rateLimit: "memory" },
+    });
   });
 
   app.get("/api/config", (_req, res) => {
@@ -447,7 +453,7 @@ export function createApp(deps: AppDeps): Express {
         return res.status(400).json({ error: phoneResult.message });
       }
 
-      const existing = deps.orders.findByIdempotency(idempotencyKey);
+      const existing = await deps.orders.findByIdempotency(idempotencyKey);
       if (existing) {
         const sheetUrl = buildSignedMediaPath(
           existing.sessionId,
@@ -578,21 +584,21 @@ export function createApp(deps: AppDeps): Express {
   app.get("/api/admin/me", (_req, res) => res.json({ ok: true }));
 
   app.get("/api/admin/overview", async (_req, res) => {
-    const orders = deps.orders.list(50).map((o) => ({
+    const orders = (await deps.orders.list(50)).map((o) => ({
       ...o,
       printSheetUrl: "/api/admin/orders/" + o.id + "/print-sheet",
     }));
     res.setHeader("Cache-Control", "no-store");
     res.json({
-      funnel: deps.kpi.getFunnelCounts(),
-      events: deps.kpi.getRecentEvents(100),
-      rejects: deps.kpi.getRejects(50),
+      funnel: await deps.kpi.getFunnelCounts(),
+      events: await deps.kpi.getRecentEvents(100),
+      rejects: await deps.kpi.getRejects(50),
       orders,
     });
   });
 
   app.get("/api/admin/orders/:id/print-sheet", async (req, res) => {
-    const order = deps.orders.get(String(req.params.id));
+    const order = await deps.orders.get(String(req.params.id));
     if (!order) return res.status(404).json({ error: "Không tìm thấy đơn." });
     const buf = await orderFiles.read(order.id);
     if (!buf) return res.status(404).json({ error: "Tờ in đã hết hạn lưu trữ." });

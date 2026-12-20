@@ -56,6 +56,14 @@ export const config = {
   adminSessionTtlMs: Number(process.env.ADMIN_SESSION_TTL_MS || 12 * 60 * 60 * 1000),
   /** Ordered print sheets are kept separately from the 15-min session TTL (default 24h). */
   orderPrintTtlMs: Number(process.env.ORDER_PRINT_TTL_MS || 24 * 60 * 60 * 1000),
+  /** Optional MongoDB (orders + KPI). Empty → local JSON file store. */
+  mongodbUri: process.env.MONGODB_URI || "",
+  mongodbDb: process.env.MONGODB_DB || "sac_net_id",
+  /** Optional Redis (rate limit). Empty → in-memory rate limit. */
+  redisHost: process.env.REDIS_HOST || "",
+  redisPort: Number(process.env.REDIS_PORT || 6379),
+  redisPassword: process.env.REDIS_PASSWORD || "",
+  redisPrefix: process.env.REDIS_PREFIX || "sacnet:",
 };
 
 export type DocPresetId =

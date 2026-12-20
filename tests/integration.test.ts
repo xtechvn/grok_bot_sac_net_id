@@ -65,7 +65,7 @@ describe("API integration flow", () => {
       const second = await request(app).post("/api/process").send(body).expect(200);
       expect(first.body.cached).toBeUndefined();
       expect(second.body.cached).toBe(true);
-      expect(deps.kpi.getFunnelCounts().outfit_applied).toBe(1);
+      expect((await deps.kpi.getFunnelCounts()).outfit_applied).toBe(1);
     } finally {
       await cleanup();
     }

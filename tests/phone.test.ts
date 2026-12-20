@@ -54,7 +54,7 @@ describe("phone normalization & order idempotency", () => {
       expect(second.status).toBe(200);
       expect(second.body.duplicate).toBe(true);
       expect(second.body.order.id).toBe(first.body.order.id);
-      expect(deps.orders.list().length).toBe(1);
+      expect((await deps.orders.list()).length).toBe(1);
     } finally {
       await cleanup();
     }

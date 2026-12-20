@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * Sắc Nét ID — download & verify the local ONNX models (100% offline inference after this).
  *
