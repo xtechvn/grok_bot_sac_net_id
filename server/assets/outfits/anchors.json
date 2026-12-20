@@ -1,0 +1,41 @@
+{
+  "shirt_white": {
+    "width": 800,
+    "height": 606,
+    "cavityCx": 399,
+    "collarTopY": 1,
+    "cavityTopY": 54,
+    "notchY": 184,
+    "cavityL": 313,
+    "cavityR": 485,
+    "shoulderY": 221,
+    "shoulderL": 48,
+    "shoulderR": 752
+  },
+  "vest": {
+    "width": 800,
+    "height": 654,
+    "cavityCx": 400,
+    "collarTopY": 1,
+    "cavityTopY": 52,
+    "notchY": 128,
+    "cavityL": 320,
+    "cavityR": 478,
+    "shoulderY": 205,
+    "shoulderL": 34,
+    "shoulderR": 766
+  },
+  "ao_dai": {
+    "width": 800,
+    "height": 720,
+    "cavityCx": 400,
+    "collarTopY": 2,
+    "cavityTopY": 51,
+    "notchY": 140,
+    "cavityL": 337,
+    "cavityR": 463,
+    "shoulderY": 216,
+    "shoulderL": 61,
+    "shoulderR": 739
+  }
+}

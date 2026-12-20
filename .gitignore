@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.tmp/
+.tmp-sessions/
+.tmp-data/
+coverage/
+.env
+.env.local
+*.log
+.DS_Store
+Thumbs.db
+uploads/
+temp/
+.vite/
+models/*.onnx
+models/*.part
