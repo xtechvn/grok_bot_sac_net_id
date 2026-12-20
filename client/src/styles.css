@@ -114,7 +114,9 @@ a {
   position: relative;
   border-radius: 18px;
   overflow: clip;
-  min-height: 220px;
+  min-height: 280px;
+  aspect-ratio: 4 / 3;
+  max-height: 340px;
   background: #d7e3f4;
   box-shadow: var(--shadow);
   animation: fade-in 0.7s ease both;
@@ -123,7 +125,8 @@ a {
 .hero-compare .hero-half {
   position: absolute;
   inset: 0;
-  background: url("/sample-portrait.jpg") center 18% / cover no-repeat;
+  /* Portrait is taller than the hero — pin to upper body/face */
+  background: url("/sample-portrait.jpg") center top / auto 115% no-repeat;
 }
 
 .hero-compare .hero-half.before {

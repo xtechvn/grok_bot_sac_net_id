@@ -2,6 +2,7 @@ node_modules/
 dist/
 .tmp/
 .tmp-sessions/
+.tmp-data/
 coverage/
 .env
 .env.local
