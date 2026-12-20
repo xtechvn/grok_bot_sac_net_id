@@ -55,7 +55,7 @@ describe("rate limiting & KPI Vietnam time", () => {
       expect(overview.body.funnel.page_view).toBeGreaterThanOrEqual(1);
       expect(overview.body.funnel.portal_reject_reported).toBeGreaterThanOrEqual(1);
       expect(overview.body.rejects[0].reason).toBe("Nền không đạt");
-      expect(deps.kpi.getFunnelCounts().portal_reject_reported).toBeGreaterThanOrEqual(1);
+      expect((await deps.kpi.getFunnelCounts()).portal_reject_reported).toBeGreaterThanOrEqual(1);
     } finally {
       await cleanup();
     }
